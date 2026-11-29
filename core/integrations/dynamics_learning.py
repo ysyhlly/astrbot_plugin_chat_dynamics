@@ -84,6 +84,11 @@ class TurnCapture:
         bundle=getattr(item,'narrative_bundle',None)
         bundle_payload=bundle.wire() if bundle is not None else {}
         self.character_scope=bundle_payload.get('scope')
+        self.persona_id = str(
+            getattr(persona, "persona_id", "")
+            or (self.character_scope.get("persona_id", "") if isinstance(self.character_scope, dict) else "")
+            or ""
+        ).strip()
         self.selected = read(current, self.scope, self.query,self.character_scope)
         message = turn.messages[-1]
         self.base = dict(schema_version=1, **self.scope, turn_id=f"{runtime.epoch}:{message.message_id}",
@@ -125,28 +130,38 @@ class TurnCapture:
             # An optional learner cannot break admission or delivery.
             return
 
-    def is_current(self):
+    def is_current(self, *, force: bool = False):
         host, current = self.host(), self.source()
+        now = time.monotonic()
+        if not force and now - float(getattr(self, "_last_current_ok_mono", 0.0) or 0.0) < 0.25:
+            if host is not None and provider(host) is current:
+                return True
         expression = getattr(self, 'expression_packet', None)
         if expression and expression.get('items'):
             from .expression_style import current as expression_current
             if host is None or provider(host) is not current or not expression_current(current, expression):
+                self._last_current_ok_mono = 0.0
                 return False
         scene = getattr(self, 'scene_packet', None)
         if scene is not None:
             from .scene_learning import current as scene_current
             if host is None or provider(host) is not current or not scene_current(current, scene):
+                self._last_current_ok_mono = 0.0
                 return False
         # If no learning affected this turn, absence or a new learner cannot cancel it.
         if not self.selected["context"] and self.selected["threshold"] is None:
+            self._last_current_ok_mono = now
             return True
         if host is None or current is None or provider(host) is not current:
+            self._last_current_ok_mono = 0.0
             return False
         latest = read(current,self.scope,self.query,self.character_scope)
         # New observations do not rewrite a frozen turn. Revoking any state that
         # this turn actually used still cancels it before delivery.
-        return (all(version in latest['versions'] for version in self.selected['versions']) and
-                (self.selected['threshold'] is None or latest['threshold'] == self.selected['threshold']))
+        ok = (all(version in latest['versions'] for version in self.selected['versions']) and
+              (self.selected['threshold'] is None or latest['threshold'] == self.selected['threshold']))
+        self._last_current_ok_mono = now if ok else 0.0
+        return ok
 
 
 def begin(host, runtime, item, persona):
@@ -178,9 +193,9 @@ def capture_for(runtime, item):
     return getattr(node, "_dynamics_learning_capture", None)
 
 
-def current(runtime, item):
+def current(runtime, item, *, force: bool = False):
     capture = capture_for(runtime, item)
-    return capture is None or capture.is_current()
+    return capture is None or capture.is_current(force=force)
 
 
 def selected(runtime, item):

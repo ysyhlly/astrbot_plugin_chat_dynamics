@@ -1552,13 +1552,13 @@
   "history_cache_high_rounds": {
     "description": "历史前缀缓存裁剪高水位（轮数）",
     "type": "int",
-    "default": 36,
+    "default": 20,
     "slider": {
       "min": 0,
       "max": 200,
       "step": 2
     },
-    "hint": "完成的历史轮数超过高水位时按块一次性裁剪至低水位，使高低水位之间前缀保持逐轮追加不变。设为 0 表示不启用插件侧滞回裁剪。",
+    "hint": "完成的历史轮数超过高水位时按块一次性裁剪至低水位，使高低水位之间前缀保持逐轮追加不变（默认 20，收紧自强化历史窗口）。设为 0 表示不启用插件侧滞回裁剪。",
     "condition": {
       "show_advanced_options": true
     }
@@ -1566,13 +1566,62 @@
   "history_cache_low_rounds": {
     "description": "历史前缀缓存裁剪低水位（轮数）",
     "type": "int",
-    "default": 20,
+    "default": 10,
     "slider": {
       "min": 0,
       "max": 199,
       "step": 2
     },
-    "hint": "触发滞回裁剪后保留的最近历史轮数，须小于高水位（默认 20）。",
+    "hint": "触发滞回裁剪后保留的最近历史轮数，须小于高水位（默认 10）。",
+    "condition": {
+      "show_advanced_options": true
+    }
+  },
+  "diversity_mode": {
+    "description": "群聊回复反同质化模式",
+    "type": "string",
+    "default": "guarded_retry",
+    "options": [
+      "off",
+      "cache_strict",
+      "guarded_retry",
+      "history_decouple",
+      "multi_candidate"
+    ],
+    "hint": "cache_strict：保持静态系统提示词字节恒定，按群滑窗注入本轮反复读与轻节奏提示；guarded_retry（默认）：叠加零成本本地撞车检测，仅在真实撞车时触发最多 1 次定向重写；history_decouple：在 HistoryViewProvider 中弱化/去口癖化旧轮次助手台词打破自强化；multi_candidate：生成 2-3 个不同立场/节奏候选并由本地多样性评分或轻量评审模型择优。私聊/任务/纠错场景自动停用闲聊扰动。"
+  },
+  "diversity_group_overrides": {
+    "description": "分群反同质化模式覆盖",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "每行一条「群号或完整UMO=模式」，如 908571786=multi_candidate；优先于全局 diversity_mode。",
+    "condition": {
+      "show_advanced_options": true
+    }
+  },
+  "multi_candidate_judge_provider": {
+    "description": "多候选轻量评审模型（可选）",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "multi_candidate 模式下用于从 2-3 个候选中择优的轻量模型（如 cmdcode/deepseek/deepseek-v4.1-flash）；留空或超时自动使用零成本本地多样性评分器。",
+    "condition": {
+      "show_advanced_options": true
+    }
+  },
+  "multi_candidate_count": {
+    "description": "多候选生成数量",
+    "type": "int",
+    "default": 3,
+    "slider": {
+      "min": 2,
+      "max": 3,
+      "step": 1
+    },
+    "hint": "multi_candidate 模式每轮生成的立场/节奏候选数量（2 或 3，默认 3）。",
     "condition": {
       "show_advanced_options": true
     }

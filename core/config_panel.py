@@ -292,8 +292,14 @@ class ConfigPanel:
             "selflearning_hub_url": cfg.selflearning_hub_url,
             "selflearning_hub_key_env": cfg.selflearning_hub_key_env,
             "stream_safe_strip_tools": bool(getattr(cfg, "stream_safe_strip_tools", False)),
-            "history_cache_high_rounds": _effective_int(cfg, "history_cache_high_rounds", 36),
-            "history_cache_low_rounds": _effective_int(cfg, "history_cache_low_rounds", 20),
+            "history_cache_high_rounds": _effective_int(cfg, "history_cache_high_rounds", 20),
+            "history_cache_low_rounds": _effective_int(cfg, "history_cache_low_rounds", 10),
+            "diversity_mode": str(getattr(cfg, "diversity_mode", "guarded_retry") or "guarded_retry"),
+            "diversity_group_overrides": [
+                f"{k}={v}" for k, v in (getattr(cfg, "diversity_group_overrides", ()) or ())
+            ],
+            "multi_candidate_judge_provider": str(getattr(cfg, "multi_candidate_judge_provider", "") or ""),
+            "multi_candidate_count": _effective_int(cfg, "multi_candidate_count", 3),
             "force_refine_host_caption": bool(getattr(cfg, "force_refine_host_caption", False)),
             "isolate_volatile_system_tail": bool(getattr(cfg, "isolate_volatile_system_tail", True)),
             "light_analysis_provider": str(getattr(cfg, "light_analysis_provider", "") or ""),
@@ -321,6 +327,10 @@ class ConfigPanel:
             elif key in {"takeover_groups", "exclude_groups"} and isinstance(value, (str, list, tuple, set, frozenset)):
                 source = value.split(",") if isinstance(value, str) else value
                 value = sorted({str(item).strip() for item in source if str(item).strip()})
+            elif key == "diversity_group_overrides":
+                from .reply_diversity import parse_group_overrides
+
+                value = [f"{k}={v}" for k, v in parse_group_overrides(value)]
             elif key in PROMPT_DEFAULTS and isinstance(value, str):
                 value = "" if key == "reply_prompt" and not value.strip() else resolve_prompt_default(key, value)
             if value != eff:

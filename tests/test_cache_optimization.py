@@ -132,8 +132,8 @@ def test_media_reply_instructions_concise_with_static_flag_and_full_fallback():
 def test_runtime_config_cache_defaults_and_validation():
     cfg, warnings = parse_runtime_config({})
     assert cfg.stream_safe_strip_tools is False
-    assert cfg.history_cache_high_rounds == 36
-    assert cfg.history_cache_low_rounds == 20
+    assert cfg.history_cache_high_rounds == 20
+    assert cfg.history_cache_low_rounds == 10
     assert cfg.force_refine_host_caption is False
     assert not warnings
 
@@ -150,7 +150,7 @@ def test_runtime_config_cache_defaults_and_validation():
     assert not warnings
 
     bad, warnings = parse_runtime_config({"history_cache_high_rounds": 20, "history_cache_low_rounds": 24})
-    assert bad.history_cache_high_rounds == 36 and bad.history_cache_low_rounds == 20
+    assert bad.history_cache_high_rounds == 20 and bad.history_cache_low_rounds == 10
     assert any("history_cache_low_rounds" in w for w in warnings)
 
 
@@ -308,6 +308,8 @@ def test_history_view_chunk_boundary_stale_image_stripping():
             [*raw, {"role": "user", "content": "now"}],
             _aligned_boundary(raw),
             session_key="s:img",
+            high_rounds=36,
+            low_rounds=20,
             chunk_size=8,
             recent_image_tail_rounds=6,
             watermark_store=store,
@@ -324,6 +326,8 @@ def test_history_view_chunk_boundary_stale_image_stripping():
         [*raw_14, {"role": "user", "content": "now"}],
         _aligned_boundary(raw_14),
         session_key="s:img",
+        high_rounds=36,
+        low_rounds=20,
         chunk_size=8,
         recent_image_tail_rounds=6,
         watermark_store=store,
@@ -343,6 +347,8 @@ def test_history_view_chunk_boundary_stale_image_stripping():
             [*raw, {"role": "user", "content": "now"}],
             _aligned_boundary(raw),
             session_key="s:img",
+            high_rounds=36,
+            low_rounds=20,
             chunk_size=8,
             recent_image_tail_rounds=6,
             watermark_store=store,
@@ -358,6 +364,8 @@ def test_history_view_chunk_boundary_stale_image_stripping():
         [*raw_22, {"role": "user", "content": "now"}],
         _aligned_boundary(raw_22),
         session_key="s:img",
+        high_rounds=36,
+        low_rounds=20,
         chunk_size=8,
         recent_image_tail_rounds=6,
         watermark_store=store,

@@ -1,4 +1,5 @@
 """Optional, cached expression adaptation. Never calls a model or sends a message."""
+import inspect
 import json
 import re
 from copy import deepcopy
@@ -11,6 +12,35 @@ GUIDANCE = '''expression_style是本群已审查的表达习惯，明确允许�
 结合本轮具体内容，少复述、少无必要总结和建议、少习惯性反问；不是每句都缩短或装俏皮。不得照搬示例的事实或经历。
 示例是加工过的写法参考，不是固定台词。不要连续使用同一个口头禅、开头、结尾或相同句式；没有相称的梗就不用梗。
 认真求助、倾诉、纠正和明确边界优先；保留必要信息、代码和格式。语义不明时只调整措辞，不擅自添加玩笑。'''
+
+
+def _supports_expression_style(caps):
+    return 'expression_style_v2' in caps or 'expression_style_v1' in caps
+
+
+def _accepts_persona_id(source, method_name='get_expression_style_context'):
+    try:
+        caps = source.learning_capabilities().get('capabilities', [])
+        if 'expression_style_v2' in caps:
+            return True
+    except Exception:
+        pass
+    fn = getattr(source, method_name, None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+        return 'persona_id' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (ValueError, TypeError):
+        return False
+
+
+def _persona_identity_matches(packet, scope):
+    p_pid = str(packet.get('persona_id') or '').strip()
+    s_pid = str(scope.get('persona_id') or '').strip()
+    if p_pid and s_pid:
+        return p_pid == s_pid
+    return packet.get('persona') == scope.get('persona')
 
 
 def corrections(query):
@@ -26,7 +56,8 @@ def corrections(query):
 
 def validate(packet, scope):
     if (not isinstance(packet, dict) or packet.get('schema_version') != 1 or ':GroupMessage:' not in scope['scope']
-            or any(packet.get(k) != scope.get(k) for k in ('scope', 'persona', 'member'))):
+            or packet.get('scope') != scope.get('scope') or packet.get('member') != scope.get('member')
+            or not _persona_identity_matches(packet, scope)):
         raise ValueError('invalid expression identity')
     rows = packet.get('items')
     if not isinstance(rows, list) or len(rows) > 1 or len(json.dumps(packet, ensure_ascii=False, allow_nan=False)) > 4000:
@@ -45,14 +76,20 @@ def validate(packet, scope):
 
 def current(source, packet):
     try:
-        if 'expression_style_v1' not in source.learning_capabilities().get('capabilities', []):
+        caps = source.learning_capabilities().get('capabilities', [])
+        if not _supports_expression_style(caps):
             return False
         scope = {k: packet[k] for k in ('scope', 'persona', 'member')}
+        if packet.get('persona_id'):
+            scope['persona_id'] = str(packet['persona_id'])
         if not packet.get('items'):
             return True
         row = packet['items'][0]
         frozen = {k: row[k] for k in ('source_id', 'revision', 'selection')}
-        latest = validate(source.get_expression_style_context(**scope, frozen=frozen), scope)
+        call_kwargs = {k: scope[k] for k in ('scope', 'persona', 'member')}
+        if scope.get('persona_id') and _accepts_persona_id(source):
+            call_kwargs['persona_id'] = scope['persona_id']
+        latest = validate(source.get_expression_style_context(**call_kwargs, frozen=frozen), scope)
         return latest['items'] == packet['items']
     except Exception:
         return False
@@ -64,16 +101,26 @@ def prepare(prompt, runtime, item):
         return prompt
     host, source = capture.host(), capture.source()
     try:
-        if host is None or source is None or bridge.provider(host) is not source or 'expression_style_v1' not in source.learning_capabilities().get('capabilities', []):
+        caps = source.learning_capabilities().get('capabilities', []) if source is not None else []
+        if host is None or source is None or bridge.provider(host) is not source or not _supports_expression_style(caps):
             return prompt
         payload = json.loads(prompt)
         if payload.get('response_plan', {}).get('action') not in {'reply', 'acknowledge', 'close', 'clarify'}:
             return prompt
         if not getattr(capture, 'expression_prepared', False):
             capture.expression_prepared = True
-            packet = validate(source.get_expression_style_context(**capture.scope,
-                scene=labels(payload.get('turn_signals') or payload.get('interaction_understanding') or {}), action=payload['response_plan']['action'], query=capture.query), capture.scope)
+            persona_id = str(getattr(capture, 'persona_id', '') or '').strip()
+            call_scope = dict(capture.scope)
+            validate_scope = dict(capture.scope)
+            if persona_id:
+                validate_scope['persona_id'] = persona_id
+                if _accepts_persona_id(source):
+                    call_scope['persona_id'] = persona_id
+            packet = validate(source.get_expression_style_context(**call_scope,
+                scene=labels(payload.get('turn_signals') or payload.get('interaction_understanding') or {}), action=payload['response_plan']['action'], query=capture.query), validate_scope)
             trace = {k: capture.scope[k] for k in ('scope', 'persona', 'member')}
+            if persona_id:
+                trace['persona_id'] = persona_id
             trace['turn_id'] = capture.base['turn_id']
             capture.expression_packet = {**packet, 'trace': trace, 'corrections': corrections(capture.query)}
             report(source, {**trace, 'stage': 'selected', 'refs': [{k:r[k] for k in ('source_id', 'revision', 'category')} for r in packet['items']]})
@@ -83,23 +130,32 @@ def prepare(prompt, runtime, item):
 
 
 def budget_examples(profiles, scenes, styles):
-    """Two total examples across all channels, without mutating frozen input/guards."""
+    """Up to 3 rotated examples across channels, without mutating frozen input/guards."""
     profiles, scenes, styles = deepcopy(profiles), deepcopy(scenes), deepcopy(styles)
-    budget = 2
+    budget = 3
     seen = set()
     def distinct(values, key, limit):
         selected = []
         for v in values:
+            if not isinstance(v, dict):
+                continue
             signature = str(v.get(key, '')).strip()
             if signature and signature not in seen and len(selected) < limit:
                 seen.add(signature)
                 selected.append(v)
         return selected
     if styles:
-        limit = 1 if scenes else 2
+        # expression_style_v2 dynamically rotates 2-3 scene-matched samples per turn; preserve up to 3.
+        limit = 3
         for row in styles:
             examples = distinct(row['value'].get('examples', []), 'text', min(limit, budget))
             row['value']['examples'] = examples
+            if 'rotated_sample_ids' in row['value']:
+                row['value']['rotated_sample_ids'] = [
+                    str(v.get('sample_id') or v.get('id') or '')
+                    for v in examples
+                    if v.get('sample_id') or v.get('id')
+                ]
             budget -= len(examples)
     for row in scenes:
         row['value']['examples'] = distinct(row['value'].get('examples', []), 'response', budget)

@@ -29,6 +29,7 @@ from .reply_request_prompt import (
     deduplicate_reply_prompt_against_history,
     internal_reply,
     isolate_hook_system_tail,
+    parse_reply_protocol,
     split_volatile_datetime_lines,
 )
 from .turn_decision import PersonaSnapshot
@@ -940,6 +941,7 @@ class AstrBotAgentBridge:
         agent_event._cd_joint_meme_supported_v1 = not internal
         agent_event._cd_reply_modes_v1 = True
         agent_event._cd_reply_actions_v1 = True
+        agent_event._cd_prefix_tag_protocol_v1 = True
         agent_event._cd_visual_reply_policy_supported_v1 = True
         try:
             sender_id = str(event.get_sender_id() or "")
@@ -1470,6 +1472,11 @@ class AstrBotAgentBridge:
                     DEFAULT_HISTORY_CACHE_HIGH_ROUNDS,
                     DEFAULT_HISTORY_CACHE_LOW_ROUNDS,
                 )
+                from .reply_diversity import (
+                    extract_diversity_context,
+                    resolve_diversity_mode,
+                    should_suppress_diversity,
+                )
 
                 history_high_rounds = int(
                     self._runtime_setting(
@@ -1481,6 +1488,19 @@ class AstrBotAgentBridge:
                         boundary_host, "history_cache_low_rounds", DEFAULT_HISTORY_CACHE_LOW_ROUNDS
                     )
                 )
+                eff_diversity_mode = resolve_diversity_mode(
+                    getattr(boundary_host, "_runtime_config", None),
+                    str(getattr(event, "unified_msg_origin", "") or ""),
+                )
+                div_ctx = extract_diversity_context(
+                    adaptation_input,
+                    session_key=str(getattr(event, "unified_msg_origin", "") or ""),
+                    private_direct=private_owned,
+                    is_internal=internal,
+                    user_text=str(getattr(agent_event, "_cd_original_user_text_v1", "") or ""),
+                )
+                div_suppressed, _ = should_suppress_diversity(div_ctx)
+                decouple_history = eff_diversity_mode == "history_decouple" and not div_suppressed
                 history_session_key = (
                     f"{scope.get('umo', '')}:{character.get('persona_id', '')}:{persona.conversation_id}"
                     if isinstance(scope, dict)
@@ -1500,6 +1520,7 @@ class AstrBotAgentBridge:
                     session_key=history_session_key,
                     high_rounds=history_high_rounds,
                     low_rounds=history_low_rounds,
+                    decouple_assistant_style=decouple_history,
                 )
                 runner.fallback_providers = [
                     HistoryViewProvider(
@@ -1515,11 +1536,68 @@ class AstrBotAgentBridge:
                         session_key=history_session_key,
                         high_rounds=history_high_rounds,
                         low_rounds=history_low_rounds,
+                        decouple_assistant_style=decouple_history,
                     )
                     for provider in getattr(runner, "fallback_providers", ())
                 ]
             if not managed and adaptation_input:
+                from .character_view import (
+                    DEFAULT_HISTORY_CACHE_HIGH_ROUNDS,
+                    DEFAULT_HISTORY_CACHE_LOW_ROUNDS,
+                    HistoryViewProvider,
+                )
                 from .reply_adaptation import ReplyGuardProvider, report_unmanaged_usage
+                from .reply_diversity import (
+                    extract_diversity_context,
+                    resolve_diversity_mode,
+                    should_suppress_diversity,
+                )
+
+                eff_diversity_mode = resolve_diversity_mode(
+                    getattr(boundary_host, "_runtime_config", None),
+                    str(getattr(event, "unified_msg_origin", "") or ""),
+                )
+                div_ctx = extract_diversity_context(
+                    adaptation_input,
+                    session_key=str(getattr(event, "unified_msg_origin", "") or ""),
+                    private_direct=private_owned,
+                    is_internal=internal,
+                    user_text=str(getattr(agent_event, "_cd_original_user_text_v1", "") or ""),
+                )
+                div_suppressed, _ = should_suppress_diversity(div_ctx)
+                if eff_diversity_mode == "history_decouple" and not div_suppressed:
+                    history_high_rounds = int(
+                        self._runtime_setting(
+                            boundary_host, "history_cache_high_rounds", DEFAULT_HISTORY_CACHE_HIGH_ROUNDS
+                        )
+                    )
+                    history_low_rounds = int(
+                        self._runtime_setting(
+                            boundary_host, "history_cache_low_rounds", DEFAULT_HISTORY_CACHE_LOW_ROUNDS
+                        )
+                    )
+                    history_session_key = f"{getattr(event, 'unified_msg_origin', '')}:{persona.conversation_id}"
+                    runner.provider = HistoryViewProvider(
+                        runner.provider,
+                        boundary_callback,
+                        history_projection_state,
+                        session_key=history_session_key,
+                        high_rounds=history_high_rounds,
+                        low_rounds=history_low_rounds,
+                        decouple_assistant_style=True,
+                    )
+                    runner.fallback_providers = [
+                        HistoryViewProvider(
+                            p,
+                            boundary_callback,
+                            history_projection_state,
+                            session_key=history_session_key,
+                            high_rounds=history_high_rounds,
+                            low_rounds=history_low_rounds,
+                            decouple_assistant_style=True,
+                        )
+                        for p in getattr(runner, "fallback_providers", ())
+                    ]
 
                 def unmanaged_learning_report(diagnostic):
                     report_unmanaged_usage(boundary_host, event, diagnostic)
@@ -1602,7 +1680,11 @@ class AstrBotAgentBridge:
                 private_trace = install_private_provider_trace(runner, req, agent_event)
 
             async def check_current_boundary():
-                if not adaptation_guard():
+                try:
+                    adapt_ok = adaptation_guard(force=True)
+                except TypeError:
+                    adapt_ok = adaptation_guard()
+                if not adapt_ok:
                     raise member_boundary.BoundaryCancelled("reply_learning_invalidated")
                 if evidence_guard is not None and not evidence_guard():
                     raise member_boundary.BoundaryCancelled("evidence_revision_changed")
@@ -1836,17 +1918,15 @@ class AstrBotAgentBridge:
             narration = ""
             poke_target_uid = ""
             had_external_chains = bool(captured_chains)
-            raw_completion = completion.strip().lstrip("\ufeff")
-            if raw_completion.startswith("```") and raw_completion.endswith("```"):
-                raw_completion = raw_completion.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-            parsed_plan = None
-            try:
-                candidate_json = json.loads(raw_completion)
-                if isinstance(candidate_json, dict) and "reply_mode" in candidate_json:
-                    parsed_plan = candidate_json
-            except (ValueError, TypeError):
-                if raw_completion.startswith("{") and '"reply_mode"' in raw_completion:
-                    raise ModelReplyFailure("invalid_reply_mode_plan")
+            has_meme_candidates = bool(meme_plan is not None and getattr(meme_plan, "candidates", ()))
+            prefix_parsed = parse_reply_protocol(
+                completion,
+                poke_supported=poke_supported,
+                has_meme_candidates=has_meme_candidates,
+            )
+            if prefix_parsed.is_legacy_json and prefix_parsed.legacy_json is None:
+                raise ModelReplyFailure("invalid_reply_mode_plan")
+            parsed_plan = prefix_parsed.legacy_json if prefix_parsed.is_legacy_json else None
 
             if parsed_plan is not None:
                 raw_poke_target = parsed_plan.get("poke_target_uid")
@@ -1859,7 +1939,111 @@ class AstrBotAgentBridge:
                     raise ModelReplyFailure("invalid_reply_mode_plan")
 
             poke_combos_native = bool(meme_plan is not None and getattr(meme_plan, "_poke_combos_v1", False))
+            prefix_tags_native = bool(meme_plan is not None and getattr(meme_plan, "_prefix_tag_protocol_v1", False))
             if (
+                parsed_plan is None
+                and meme_plan is not None
+                and prefix_tags_native
+            ):
+                # New visual_media natively resolves prefix-tag protocol + meme candidates + poke combos.
+                try:
+                    completion, meme_chains = meme_plan.resolve(completion)
+                except ValueError as exc:
+                    if str(exc) not in {
+                        "silent_after_generation",
+                        "poke_after_generation",
+                        "poke_text_after_generation",
+                        "poke_meme_after_generation",
+                    } or not agent_event.get_extra(
+                        "visual_media_generation_requested", False
+                    ):
+                        raise ModelReplyFailure(str(exc)) from exc
+                    completion, meme_chains = "", []
+                    requested_reply_mode = getattr(meme_plan, "requested_reply_mode", "silent")
+                    reply_mode = requested_reply_mode
+                else:
+                    reply_mode = getattr(meme_plan, "reply_mode", "meme_only" if meme_chains else "text")
+                    requested_reply_mode = getattr(meme_plan, "requested_reply_mode", reply_mode)
+                    reply_reason = getattr(meme_plan, "reply_reason", "plain_reply")
+                    raw_narration = str(getattr(meme_plan, "narration", "") or "")
+                    narration = _sanitize_reply_narration(raw_narration, max_chars=118, wrap=True) if raw_narration.strip() else ""
+                    if reply_mode == "silent" and narration:
+                        reply_mode = "narration"
+                    resolved_target = getattr(meme_plan, "poke_target_uid", None)
+                    if isinstance(resolved_target, str) and resolved_target.strip():
+                        poke_target_uid = resolved_target.strip()
+                    if reply_mode not in _POKE_REPLY_MODES:
+                        poke_target_uid = ""
+                captured_chains.extend(meme_chains)
+            elif parsed_plan is None:
+                # Prefix-tag protocol without visual_media (or with legacy visual_media bridged cleanly).
+                completion = prefix_parsed.text
+                reply_mode = prefix_parsed.reply_mode
+                requested_reply_mode = prefix_parsed.requested_reply_mode
+                reply_reason = prefix_parsed.reply_reason
+                narration = prefix_parsed.narration
+                poke_target_uid = prefix_parsed.poke_target_uid
+                if (
+                    meme_plan is not None
+                    and prefix_parsed.meme_id is not None
+                    and has_meme_candidates
+                ):
+                    if agent_event.get_extra("visual_media_generation_requested", False):
+                        if reply_mode in ("meme_only", "poke_meme"):
+                            completion = ""
+                            reply_mode = "text"
+                            reply_reason = "tool_effect_blocks_silence"
+                            poke_target_uid = ""
+                        elif reply_mode == "text_meme":
+                            reply_mode = "text"
+                            reply_reason = "tool_effect_blocks_silence"
+                    else:
+                        bridged_mode = "text_meme" if completion.strip() else "meme_only"
+                        bridged_plan = json.dumps(
+                            {
+                                "reply_mode": bridged_mode,
+                                "text": completion if bridged_mode == "text_meme" else "",
+                                "meme_id": prefix_parsed.meme_id,
+                                "narration": "",
+                            },
+                            ensure_ascii=False,
+                        )
+                        try:
+                            bridged_text, meme_chains = meme_plan.resolve(bridged_plan)
+                        except ValueError as exc:
+                            if str(exc) == "joint_meme_candidate_unavailable":
+                                meme_chains = []
+                                if reply_mode == "poke_meme":
+                                    reply_mode = "poke"
+                                    reply_reason = "meme_unavailable"
+                                elif reply_mode == "meme_only":
+                                    reply_mode = "silent"
+                                    reply_reason = "meme_unavailable"
+                                elif reply_mode == "text_meme":
+                                    reply_mode = "text"
+                                    reply_reason = "meme_unavailable"
+                                else:
+                                    reply_reason = "meme_unavailable"
+                            else:
+                                raise ModelReplyFailure(str(exc)) from exc
+                        else:
+                            if meme_chains:
+                                captured_chains.extend(meme_chains)
+                                if reply_mode == "text_meme":
+                                    completion = bridged_text
+                                elif reply_mode == "poke_text":
+                                    completion = bridged_text
+                            else:
+                                if reply_mode == "poke_meme":
+                                    reply_mode = "poke"
+                                    reply_reason = "meme_unavailable"
+                                elif reply_mode == "meme_only":
+                                    reply_mode = "silent"
+                                    reply_reason = "meme_unavailable"
+                                elif reply_mode == "text_meme":
+                                    reply_mode = "text"
+                                    reply_reason = "meme_unavailable"
+            elif (
                 parsed_plan is not None
                 and not poke_combos_native
                 and parsed_plan.get("reply_mode") in ("poke_text", "poke_meme")
@@ -2025,7 +2209,11 @@ class AstrBotAgentBridge:
                 reply_reason = "tool_effect_blocks_silence"
 
             async def reply_sources_current():
-                if not adaptation_guard():
+                try:
+                    adapt_ok = adaptation_guard(force=True)
+                except TypeError:
+                    adapt_ok = adaptation_guard()
+                if not adapt_ok:
                     return False
                 return native_validator is None or await native_validator() is True
 

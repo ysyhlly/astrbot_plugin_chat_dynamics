@@ -5,20 +5,307 @@ from __future__ import annotations
 import json
 import re
 
+from dataclasses import dataclass
+
 from .media_reply_policy import media_reply_instructions
 from .reply_adaptation import GUIDANCE as ADAPTATION_GUIDANCE
 from .turn_decision import REPLY_INSTRUCTIONS
 
 
 REPLY_PROTOCOL = """[回应方式协议]
-最终只输出一个 JSON 对象，不要输出任何分析过程或标签：
-{"reply_mode":"text|meme_only|text_meme|poke|poke_text|poke_meme|silent","text":"","meme_id":null,"narration":"","poke_target_uid":null}
-仅使用本轮权限列出的模式；poke_target_uid 可省略（默认戳当前发言者，填其他人时必须取自上下文真实非机器人 user_id）。
-- text：文字回复，text 非空，meme_id 为 null。纯文字时别在台词里声称“回戳了你”，边戳边说请直接用 poke_text。
-- meme_only / text_meme：从本轮候选填整数 meme_id；meme_only 时 text 留空，text_meme 时 text 非空。
-- poke / poke_text / poke_meme：轻触回应；poke 与 poke_meme 的 text 留空，poke_text 的 text 非空，poke_meme 填候选 meme_id。
-- silent：保持沉默，text 留空，meme_id 与 poke_target_uid 为 null；narration 填单行全角括号第三人称状态旁白（≤120 字，未知时只写角色暂未回应，不编造活动）。仅在被明确 @ 触发强制回应时才会对外发出该旁白，其余场景完全静默。
-- 先决定模式：选 silent 或 poke 时不调用发送/生图工具；已调用生图等工具后以 text 收尾。"""
+直接输出自然口语回复，不要包 JSON，也不要输出分析过程；需要连发两三句时用空行分隔气泡。
+仅在确实需要非纯文字动作时，于回复最开头使用控制标签（可组合）：
+- 纯文字：直接写回复内容（无需任何标签）。纯文字时别在台词里声称“回戳了你”，边戳边说请用 [POKE]。
+- 发表情：[MEME:<id>]（id 取自本轮候选整数）。单独发只写 [MEME:<id>]；配文则另起一行写正文，如 [MEME:2]\\n短句。
+- 戳一戳：[POKE]（默认戳当前发言者）或 [POKE:<uid>]（uid 须为上下文真实非机器人 user_id）。可单独使用，也可与正文（[POKE]\\n短句）或候选表情（[POKE]\\n[MEME:2]）组合。
+- 保持沉默：[SILENT]。仅在被明确 @ 触发强制回应时，可在其后附一行全角括号第三人称状态旁白（≤120 字，未知时只写角色暂未回应，不编造活动）；其余场景只写 [SILENT] 保持完全静默。
+- 仅使用本轮权限列出的方式；选 [SILENT] 或 [POKE] 时不调用发送/生图工具，已调用生图等工具后直接用文字收尾。"""
+
+_LEADING_TAG_RE = re.compile(
+    r"^[ \t\r\n]*\[(SILENT|POKE|MEME)(?:\s*[:：]\s*([^\]]*))?\](?:[ \t]*(?:\r?\n)?)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ParsedPrefixReply:
+    """Normalized result of parsing a prefix-tag (or legacy JSON) model completion."""
+
+    reply_mode: str
+    requested_reply_mode: str
+    text: str = ""
+    meme_id: int | None = None
+    narration: str = ""
+    poke_target_uid: str = ""
+    reply_reason: str = "plain_reply"
+    had_meme_tag: bool = False
+    meme_id_invalid: bool = False
+    had_poke_tag: bool = False
+    had_silent_tag: bool = False
+    is_legacy_json: bool = False
+    legacy_json: dict | None = None
+
+
+def _normalize_silent_narration(raw: str, *, max_chars: int = 118) -> str:
+    lines = [line.strip() for line in str(raw or "").splitlines() if line.strip()]
+    text = " ".join(lines).strip()
+    while (text.startswith("（") and text.endswith("）")) or (
+        text.startswith("(") and text.endswith(")")
+    ):
+        text = text[1:-1].strip()
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        limit = max(1, max_chars - 1)
+        clipped = text[:limit].rstrip("，,、;；:： ")
+        text = (clipped or text[:limit]) + "…"
+    return f"（{text}）"
+
+
+def parse_reply_protocol(
+    completion: str,
+    *,
+    poke_supported: bool = False,
+    has_meme_candidates: bool = False,
+    valid_meme_ids: set[int] | frozenset[int] | None = None,
+) -> ParsedPrefixReply:
+    """Parse lightweight prefix-tag protocol with full legacy JSON fallback.
+
+    Aligns 100% with visual_media's JointMemePlan prefix-tag rules:
+    - Plain text default (no wrapper; blank lines split bubbles).
+    - Leading tags (case-insensitive, full-width or ASCII colon, duplicate tags consumed):
+      [SILENT], [POKE], [POKE:<uid>], [MEME:<id>].
+    - [SILENT] wins over [MEME]/[POKE]; optional trailing narration becomes mode='narration'.
+    - Invalid/unavailable [MEME:<bad>] degrades gracefully (to text/poke_text/poke/silent).
+    - Unsupported [POKE] strips tag and degrades gracefully (poke_text->text, poke_meme->meme_only, poke->silent).
+    - Legacy JSON dict containing 'reply_mode' is returned via is_legacy_json=True.
+    """
+    raw = str(completion or "").lstrip("\ufeff")
+    stripped = raw.strip()
+
+    # 1. Legacy JSON fallback (including optional fenced JSON block).
+    json_candidate = stripped
+    if json_candidate.startswith("```") and json_candidate.endswith("```"):
+        inner = json_candidate.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        if inner.startswith("{") and '"reply_mode"' in inner:
+            json_candidate = inner
+    if json_candidate.startswith("{"):
+        try:
+            parsed = json.loads(json_candidate)
+        except (ValueError, TypeError):
+            if '"reply_mode"' in json_candidate:
+                return ParsedPrefixReply(
+                    reply_mode="",
+                    requested_reply_mode="",
+                    reply_reason="invalid_reply_mode_plan",
+                    is_legacy_json=True,
+                    legacy_json=None,
+                )
+        else:
+            if isinstance(parsed, dict) and "reply_mode" in parsed:
+                return ParsedPrefixReply(
+                    reply_mode=str(parsed.get("reply_mode") or ""),
+                    requested_reply_mode=str(parsed.get("reply_mode") or ""),
+                    is_legacy_json=True,
+                    legacy_json=parsed,
+                )
+
+    # 2. Leading prefix-tag loop (never touches mid-sentence bracket text).
+    rest = raw
+    has_silent = False
+    has_poke = False
+    poke_target_uid = ""
+    has_meme = False
+    meme_id: int | None = None
+    meme_id_invalid = False
+
+    while True:
+        match = _LEADING_TAG_RE.match(rest)
+        if not match:
+            break
+        tag = match.group(1).upper()
+        arg = (match.group(2) or "").strip()
+        rest = rest[match.end() :]
+        if tag == "SILENT":
+            has_silent = True
+        elif tag == "POKE":
+            has_poke = True
+            if arg and not poke_target_uid:
+                poke_target_uid = arg
+        elif tag == "MEME":
+            if not has_meme:
+                has_meme = True
+                if arg.isascii() and arg.isdigit():
+                    parsed_id = int(arg)
+                    if parsed_id >= 1:
+                        meme_id = parsed_id
+                    else:
+                        meme_id_invalid = True
+                else:
+                    meme_id_invalid = True
+
+    body = rest.lstrip(" \t\r\n").rstrip() if (has_silent or has_poke or has_meme) else stripped
+
+    # 3. [SILENT] always wins over [MEME]/[POKE].
+    # When combined with [MEME]/[POKE], stay strictly silent with empty narration (#10.4).
+    if has_silent:
+        narration = _normalize_silent_narration(body) if (body and not has_meme and not has_poke) else ""
+        if narration:
+            return ParsedPrefixReply(
+                reply_mode="narration",
+                requested_reply_mode="silent",
+                text="",
+                narration=narration,
+                reply_reason="model_silent_narration",
+                had_meme_tag=has_meme,
+                meme_id_invalid=meme_id_invalid,
+                had_poke_tag=has_poke,
+                had_silent_tag=True,
+            )
+        return ParsedPrefixReply(
+            reply_mode="silent",
+            requested_reply_mode="silent",
+            text="",
+            narration="",
+            reply_reason="model_selected_silent",
+            had_meme_tag=has_meme,
+            meme_id_invalid=meme_id_invalid,
+            had_poke_tag=has_poke,
+            had_silent_tag=True,
+        )
+
+    # 4. Validate poke & meme availability with graceful degradation.
+    poke_active = has_poke and poke_supported
+    effective_poke_uid = poke_target_uid if poke_active else ""
+
+    meme_available = (
+        has_meme
+        and meme_id is not None
+        and has_meme_candidates
+        and (valid_meme_ids is None or meme_id in valid_meme_ids)
+    )
+    if has_meme and not meme_available:
+        effective_meme_id = None
+        if valid_meme_ids is not None and meme_id is not None and meme_id not in valid_meme_ids:
+            meme_id_invalid = True
+    else:
+        effective_meme_id = meme_id if meme_available else None
+
+    if poke_active and meme_available:
+        if body:
+            return ParsedPrefixReply(
+                reply_mode="poke_text",
+                requested_reply_mode="poke_text",
+                text=body,
+                meme_id=effective_meme_id,
+                poke_target_uid=effective_poke_uid,
+                reply_reason="model_selected_poke_text",
+                had_meme_tag=True,
+                had_poke_tag=True,
+            )
+        return ParsedPrefixReply(
+            reply_mode="poke_meme",
+            requested_reply_mode="poke_meme",
+            text="",
+            meme_id=effective_meme_id,
+            poke_target_uid=effective_poke_uid,
+            reply_reason="model_selected_poke_meme",
+            had_meme_tag=True,
+            had_poke_tag=True,
+        )
+
+    if poke_active:
+        if body:
+            reason = "invalid_meme_id_fallback" if has_meme else "model_selected_poke_text"
+            return ParsedPrefixReply(
+                reply_mode="poke_text",
+                requested_reply_mode="poke_text",
+                text=body,
+                poke_target_uid=effective_poke_uid,
+                reply_reason=reason,
+                had_meme_tag=has_meme,
+                meme_id_invalid=meme_id_invalid,
+                had_poke_tag=True,
+            )
+        reason = (
+            ("invalid_meme_id_fallback" if meme_id_invalid else "meme_unavailable")
+            if has_meme
+            else "model_selected_poke"
+        )
+        return ParsedPrefixReply(
+            reply_mode="poke",
+            requested_reply_mode="poke_meme" if has_meme else "poke",
+            text="",
+            poke_target_uid=effective_poke_uid,
+            reply_reason=reason,
+            had_meme_tag=has_meme,
+            meme_id_invalid=meme_id_invalid,
+            had_poke_tag=True,
+        )
+
+    if meme_available:
+        if body:
+            return ParsedPrefixReply(
+                reply_mode="text_meme",
+                requested_reply_mode="text_meme",
+                text=body,
+                meme_id=effective_meme_id,
+                reply_reason="model_selected_text_meme",
+                had_meme_tag=True,
+                had_poke_tag=has_poke,
+            )
+        return ParsedPrefixReply(
+            reply_mode="meme_only",
+            requested_reply_mode="meme_only",
+            text="",
+            meme_id=effective_meme_id,
+            reply_reason="model_selected_meme_only",
+            had_meme_tag=True,
+            had_poke_tag=has_poke,
+        )
+
+    if body:
+        if has_meme:
+            reason = "invalid_meme_id_fallback" if meme_id_invalid else "meme_unavailable"
+        elif has_poke:
+            reason = "poke_unsupported_fallback"
+        else:
+            reason = "plain_reply"
+        return ParsedPrefixReply(
+            reply_mode="text",
+            requested_reply_mode="text",
+            text=body,
+            reply_reason=reason,
+            had_meme_tag=has_meme,
+            meme_id_invalid=meme_id_invalid,
+            had_poke_tag=has_poke,
+        )
+
+    if has_meme:
+        return ParsedPrefixReply(
+            reply_mode="silent",
+            requested_reply_mode="meme_only",
+            text="",
+            reply_reason="invalid_meme_id_fallback" if meme_id_invalid else "meme_unavailable",
+            had_meme_tag=True,
+            meme_id_invalid=meme_id_invalid,
+            had_poke_tag=has_poke,
+        )
+    if has_poke:
+        return ParsedPrefixReply(
+            reply_mode="silent",
+            requested_reply_mode="poke",
+            text="",
+            reply_reason="poke_unsupported",
+            had_poke_tag=True,
+        )
+    return ParsedPrefixReply(
+        reply_mode="text",
+        requested_reply_mode="text",
+        text="",
+        reply_reason="plain_reply",
+    )
 
 SILENT_DISPLAY_SCOPE = (
     "[不回时的展示范围] 仅在被明确 @ 触发强制回应时，选 silent 才会对外发送 narration 旁白；"
@@ -362,7 +649,7 @@ def assemble_reply_prompts(
     )
 
     turn: list[str] = []
-    modes = ["text", "silent"]
+    modes = ["纯文字", "[SILENT]"]
     has_candidates = False
 
     if has_visual_policy_tuple:
@@ -383,10 +670,10 @@ def assemble_reply_prompts(
             turn.append(rendered_state)
         has_candidates = bool(candidate_ids)
         if has_candidates and supports_actions:
-            modes.extend(("meme_only", "text_meme"))
+            modes.append("[MEME:<id>]")
         elif has_candidates:
             turn.append(
-                "选择发送现成候选时，请用视觉插件规定的旧版 media 计划，不添加 reply_mode 字段。"
+                "选择发送现成候选时，请用视觉插件规定的旧版 media 计划。"
             )
     elif not internal and vm_static_policy and supports_actions:
         # visual_media already appended static MEDIA_POLICY + [本轮回应方式] to host_prompt;
@@ -396,20 +683,20 @@ def assemble_reply_prompts(
         stable.append(REPLY_PROTOCOL)
         if not internal:
             if plan is None:
-                available_modes = "text|poke|poke_text|silent" if poke_supported else "text|silent"
-                turn.append(f"本轮可选回应方式：{available_modes}。")
+                available_modes = "纯文字、[POKE]、[SILENT]" if poke_supported else "纯文字、[SILENT]"
+                turn.append(f"本轮可用回应方式：{available_modes}。")
             else:
                 has_candidates = bool(getattr(plan, "candidates", ()))
                 if has_candidates and not supports_actions:
                     turn.append(
-                        "选择发送现成候选时，请用视觉插件规定的旧版 media 计划，不添加 reply_mode 字段。"
+                        "选择发送现成候选时，请用视觉插件规定的旧版 media 计划。"
                     )
 
     if not internal:
         if poke_supported:
-            modes.extend(("poke", "poke_text"))
+            modes.append("[POKE]")
             if has_candidates and supports_actions:
-                modes.append("poke_meme")
+                modes.append("[POKE]+[MEME:<id>]")
         media = media_reply_instructions(event, internal=False)
         if media:
             stable.append(media)
@@ -417,12 +704,12 @@ def assemble_reply_prompts(
         # system_prompt so boundary_state/tool fluctuations never flip sysB.
         stable.append(BOUNDARY_AUTHORIZATION)
         if has_visual_policy_tuple:
-            turn.append("本轮可选回应方式：" + "、".join(modes) + "。")
+            turn.append("本轮可用回应方式：" + "、".join(modes) + "。")
     else:
         turn.append(
-            "本轮是已安排的角色内部动机，只可用文字或保持沉默，不具备使用工具或额外对外操作的权限。"
+            "本轮是已安排的角色内部动机，只可用文字或 [SILENT] 保持沉默，不具备使用工具或额外对外操作的权限。"
         )
-        turn.append("本轮可选回应方式：" + "、".join(modes) + "。")
+        turn.append("本轮可用回应方式：" + "、".join(modes) + "。")
 
     if managed and managed.get("purpose") == "history_quote":
         turn.append(HISTORY_QUOTE_AUTHORIZATION)

@@ -103,9 +103,19 @@ _LM_RECALL_ROUTE_NAMES = frozenset({
     "scope_auth", "history_legacy", "history_managed", "narrative_events",
     "narrative_sources", "candidate_recheck", "evidence_view", "ready_baseline",
     "semantic_legacy", "semantic_managed",
+    "cross_group_verify", "cross_group_history", "cross_group_semantic",
     "revision_peek", "scope_memory_policy", "scope_session", "scope_plugin", "scope_config", "baseline_recheck",
 })
 _LM_RECALL_ROUTE_STATES = frozenset({"timeout", "error", "busy", "closed", "unavailable"})
+_UNVERIFIED_SUMMARY_FALLBACK_PREFIX = (
+    "[记忆摘要参考，非已核验原话，请勿直接当作原话复述]\n"
+)
+_CROSS_GROUP_MEMORY_PREFIX = (
+    "[来自其他授权群的记忆（非本群发言），注意勿将别群成员混为本群当前对话者]\n"
+)
+_SECONDARY_MEMORY_SLOT_LABEL = (
+    "记忆摘要参考（非已核验原话，请勿直接当作原话复述；跨群条目非本群发言）"
+)
 
 
 def safe_livingmemory_recall_diagnostics(diagnostics):
@@ -173,7 +183,9 @@ def decision_materials(items, limit=6):
     items = [historical_item(row) for row in items]
     memory = [row for row in items if row.get("provider") == "livingmemory"]
     historical = [row for row in memory if str(row.get("provenance_kind", "")).startswith("historical")]
-    buckets = [historical + [row for row in memory if row not in historical],
+    fallback = [row for row in memory if row.get("provenance_kind") == "unverified_summary_fallback"]
+    other_memory = [row for row in memory if row not in historical and row not in fallback]
+    buckets = [historical + other_memory + fallback,
                [row for row in items if row.get("provider") == "self_learning"],
                [row for row in items if row.get("provider") == "portrayal"],
                [row for row in items if row.get("provider") not in
@@ -184,7 +196,7 @@ def decision_materials(items, limit=6):
             if bucket and len(selected) < limit:
                 row = bucket.pop(0)
                 selected.append({key: value for key, value in row.items() if key in
-                                 {"text", "source_id", "provider", "fact_kind", "unknown", "provenance_kind", "subject_id", "source_umo"}})
+                                 {"text", "source_id", "provider", "fact_kind", "unknown", "provenance_kind", "subject_id", "source_umo", "is_cross_group"}})
     for row in selected:
         row["text"] = excerpt(row.get("text", ""), 220)
     return selected
@@ -218,7 +230,7 @@ def safe_evidence_atom(atom):
         return None
     result = {key: atom[key] for key in ("atom_id", "kind", "status", "claim", "conditions",
               "polarity", "valid_from", "valid_until", "confidence", "source_status",
-              "delivery_status", "execution_status") if key in atom}
+              "delivery_status", "execution_status", "is_cross_group", "source_umo") if key in atom}
     refs = atom.get("source_refs")
     if isinstance(refs, list):
         result["source_refs"] = [{key: ref[key] for key in
@@ -612,11 +624,37 @@ class TurnContextBundle:
         snapshot = speaker_snapshot(data["snapshot"], data.get("speaker_id", ""), data.get("captured_at", 0))
         evidence = data.get("evidence_view")
         raw_slots = evidence.get("slots", {}) if isinstance(evidence, dict) and evidence.get("available") is True else {}
-        # Evidence atoms already occupy their typed slots; do not duplicate the
-        # same claims in context_items and let them consume the budget twice.
-        raw_items = [row for row in data.get("context_items", [])
-                     if not (isinstance(row, dict) and row.get("provenance_kind") == "evidence_view_atom")]
+        # Evidence atoms already occupy their typed slots; secondary summary
+        # fallbacks occupy their own clearly labeled reference slot so they are
+        # never mixed with verified utterances or counted twice.
+        raw_context = data.get("context_items", [])
+        raw_items = [row for row in raw_context
+                     if not (isinstance(row, dict) and row.get("provenance_kind") in {
+                         "evidence_view_atom", "unverified_summary_fallback"
+                     })]
         items = decision_materials(raw_items)
+        raw_secondary = data.get("secondary_memory_references")
+        if not isinstance(raw_secondary, list):
+            raw_secondary = [
+                row for row in raw_context
+                if isinstance(row, dict)
+                and row.get("provider") == "livingmemory"
+                and row.get("provenance_kind") == "unverified_summary_fallback"
+            ]
+        secondary_refs = []
+        for row in raw_secondary[:6]:
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str) or not row["text"].strip():
+                continue
+            entry = {
+                "source_id": str(row.get("source_id") or "")[:240],
+                "fact_kind": "secondary_summary",
+                "provenance_kind": "unverified_summary_fallback",
+                "text": excerpt(row["text"], 300),
+                "is_cross_group": bool(row.get("is_cross_group", False)),
+            }
+            if isinstance(row.get("source_umo"), str) and row["source_umo"].strip():
+                entry["source_umo"] = row["source_umo"].strip()[:180]
+            secondary_refs.append(entry)
         base = {"revision": snapshot.get("revision"), "scope_revision": snapshot.get("scope_revision"),
                 "availability": snapshot.get("availability", "unknown"),
                 "activity": excerpt(activity_text(snapshot), 220),
@@ -641,6 +679,11 @@ class TurnContextBundle:
         horizons_slot = data.get("horizons_decision_slot")
         if isinstance(horizons_slot, dict) and horizons_slot:
             base["horizons"] = copy.deepcopy(horizons_slot)
+        if secondary_refs:
+            base["secondary_memory_references"] = {
+                "label": _SECONDARY_MEMORY_SLOT_LABEL,
+                "items": secondary_refs,
+            }
 
         def _dump_len(obj):
             return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
@@ -660,6 +703,22 @@ class TurnContextBundle:
             items_overhead -= popped + (1 if item_lens else 0)
         # Snapshot summaries and external media hints are optional; current life
         # commitments and all current/boundary atoms are never truncated to satisfy the soft budget.
+        if _dump_len(result) > budget and "secondary_memory_references" in base:
+            ref_slot = base["secondary_memory_references"]
+            ref_items = list(ref_slot.get("items", [])) if isinstance(ref_slot, dict) else []
+            while ref_items and _dump_len(result) > budget:
+                ref_items.pop()
+                if ref_items:
+                    base["secondary_memory_references"] = {
+                        "label": _SECONDARY_MEMORY_SLOT_LABEL,
+                        "items": ref_items,
+                    }
+                else:
+                    base.pop("secondary_memory_references", None)
+                skeleton = {**base, "context_items": items}
+                slot_budget = max(0, int(budget) - _dump_len(skeleton))
+                slots, diagnostics = select_evidence_slots(raw_slots, slot_budget)
+                result = {**skeleton, "evidence_slots": slots, "evidence_slot_diagnostics": diagnostics}
         if _dump_len(result) > budget and base.get("summary"):
             base["summary"] = ""
             skeleton = {**base, "context_items": items}
@@ -1502,7 +1561,7 @@ class NarrativeCoordinator:
                 raw_recall_view = ((livingmemory_result or {}).get("evidence_view")
                                    if livingmemory_result is not None else None)
                 status = livingmemory_result.get("evidence_status") if livingmemory_result else None
-                if status in {"ready", "empty", "pending", "partial", "deferred", "invalid", "unavailable", "timeout"}:
+                if status in {"ready", "empty", "pending", "partial", "deferred", "invalid", "unavailable", "timeout", "fallback_summary"}:
                     availability["livingmemory_evidence_status"] = status
                     availability["livingmemory_recall_status"] = status
                 diagnostics = livingmemory_result.get("diagnostics") if livingmemory_result else None
@@ -1578,6 +1637,51 @@ class NarrativeCoordinator:
         availability["livingmemory_projection_stage_counts"] = _bounded_projection_stage_counts(
             raw_recall_view, evidence_view, None
         )
+        secondary_memory_references = []
+        if purpose != "history_quote" and isinstance(livingmemory_result, dict):
+            lm_rows = livingmemory_result.get("items")
+            if isinstance(lm_rows, list):
+                for row in lm_rows[:8]:
+                    if (
+                        not isinstance(row, dict)
+                        or row.get("provenance_kind") != "unverified_summary_fallback"
+                        or row.get("fact_kind") != "secondary_summary"
+                    ):
+                        continue
+                    source_id = str(row.get("source_id") or "").strip()
+                    text = str(row.get("text") or "").strip()
+                    if not source_id or not text:
+                        continue
+                    owner = row.get("scope") or {}
+                    if not same_scope(owner, scope4):
+                        continue
+                    is_cross_group = bool(row.get("is_cross_group", False))
+                    if is_cross_group and _CROSS_GROUP_MEMORY_PREFIX.strip() not in text:
+                        text = _CROSS_GROUP_MEMORY_PREFIX + text
+                    if _UNVERIFIED_SUMMARY_FALLBACK_PREFIX.strip() not in text:
+                        text = _UNVERIFIED_SUMMARY_FALLBACK_PREFIX + text
+                    source_umo = str(row.get("source_umo") or "").strip()
+                    ref_entry = {
+                        "scope": scope4,
+                        "source_id": source_id[:240],
+                        "provider": "livingmemory",
+                        "fact_kind": "secondary_summary",
+                        "provenance_kind": "unverified_summary_fallback",
+                        "text": text,
+                        "unknown": True,
+                        "is_cross_group": is_cross_group,
+                        "source_umo": source_umo[:180],
+                    }
+                    if row.get("occurred_at") is not None:
+                        ref_entry["occurred_at"] = row.get("occurred_at")
+                    secondary_memory_references.append(ref_entry)
+                    if len(secondary_memory_references) >= 6:
+                        break
+        has_verified_atoms = bool(
+            isinstance(evidence_view, dict)
+            and isinstance(evidence_view.get("atoms"), list)
+            and evidence_view["atoms"]
+        )
         if evidence_view is not None:
             # Host history is projected by the provider wrapper. Do not append
             # a second, weakly mapped legacy summary even for quote requests;
@@ -1598,16 +1702,31 @@ class NarrativeCoordinator:
                     refs = atom.get("source_refs")
                     if not isinstance(refs, list) or not refs:
                         continue
-                    context_items.append({"scope": scope4, "source_id": atom["atom_id"][:240],
-                                          "provider": "livingmemory", "fact_kind": str(atom.get("kind") or "evidence"),
-                                          "text": atom["claim"], "provenance_kind": "evidence_view_atom",
-                                          "evidence_refs": refs[:8], "evidence_status": str(atom.get("status") or "unknown")})
+                    atom_entry = {"scope": scope4, "source_id": atom["atom_id"][:240],
+                                  "provider": "livingmemory", "fact_kind": str(atom.get("kind") or "evidence"),
+                                  "text": atom["claim"], "provenance_kind": "evidence_view_atom",
+                                  "evidence_refs": refs[:8], "evidence_status": str(atom.get("status") or "unknown")}
+                    if atom.get("is_cross_group") is True:
+                        atom_entry["is_cross_group"] = True
+                        if isinstance(atom.get("source_umo"), str) and atom["source_umo"].strip():
+                            atom_entry["source_umo"] = atom["source_umo"].strip()[:180]
+                    context_items.append(atom_entry)
         else:
             # Without a source-aware view, legacy recall prose cannot safely be
-            # used as evidence in a managed reply.
+            # used as verified evidence in a managed reply. Controlled
+            # unverified_summary_fallback items stay strictly separated in
+            # secondary_memory_references (never mixed into verified slots).
             availability["livingmemory_evidence_view"] = False
             if livingmemory_result and not availability.get("livingmemory_evidence_status"):
-                availability["livingmemory_evidence_status"] = "unavailable"
+                availability["livingmemory_evidence_status"] = (
+                    "fallback_summary" if secondary_memory_references else "unavailable"
+                )
+        if secondary_memory_references:
+            availability["livingmemory_secondary_summary_count"] = len(secondary_memory_references)
+            if not has_verified_atoms:
+                availability["livingmemory_evidence_status"] = "fallback_summary"
+                availability["livingmemory_recall_status"] = "fallback_summary"
+            context_items.extend(secondary_memory_references)
         prior = item.narrative_bundle.wire() if item.narrative_bundle is not None else {}
         extra_view = _validated_evidence_view(prior.get("evidence_view"), scope4, purpose, card_version)
         extra_usable = False
@@ -1652,6 +1771,20 @@ class NarrativeCoordinator:
                    "effective_core_version": card_version, "purpose": purpose,
                    "host_history_snapshot": history_snapshot,
                    "evidence_view": evidence_view}
+        if secondary_memory_references:
+            kept_secondary_ids = {
+                (row.get("source_id"), row.get("text"))
+                for row in context_items
+                if isinstance(row, dict)
+                and row.get("provider") == "livingmemory"
+                and row.get("provenance_kind") == "unverified_summary_fallback"
+            }
+            filtered_secondary = [
+                row for row in secondary_memory_references
+                if (row.get("source_id"), row.get("text")) in kept_secondary_ids
+            ]
+            if filtered_secondary:
+                payload["secondary_memory_references"] = filtered_secondary
         payload["preparation_phase"] = "decision" if lightweight else "reply"
         if lightweight:
             availability["livingmemory_evidence_status"] = "deferred"

@@ -10,6 +10,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Tuple
 
 from .prompt_policy import DEFAULT_DECISION_PROMPT, DEFAULT_REPLY_PROMPT, MAX_PROMPT_CHARS, resolve_prompt_default
+from .reply_diversity import (
+    DEFAULT_DIVERSITY_MODE,
+    DEFAULT_MULTI_CANDIDATE_COUNT,
+    normalize_diversity_mode,
+    parse_group_overrides,
+)
 
 
 PIPELINE_FILTER = "filter"
@@ -167,8 +173,12 @@ class RuntimeConfig:
     narrative_rpc_timeout_seconds: int = 5
     narrative_evidence_timeout_seconds: int = 10
     stream_safe_strip_tools: bool = False
-    history_cache_high_rounds: int = 36
-    history_cache_low_rounds: int = 20
+    history_cache_high_rounds: int = 20
+    history_cache_low_rounds: int = 10
+    diversity_mode: str = DEFAULT_DIVERSITY_MODE
+    diversity_group_overrides: tuple[tuple[str, str], ...] = ()
+    multi_candidate_judge_provider: str = ""
+    multi_candidate_count: int = DEFAULT_MULTI_CANDIDATE_COUNT
     force_refine_host_caption: bool = False
     isolate_volatile_system_tail: bool = True
     pending_input_soft_timeout: float = 12.0
@@ -328,11 +338,19 @@ def parse_runtime_config(raw: Any) -> Tuple[RuntimeConfig, tuple[str, ...]]:
         warnings.append("addressivity thresholds overlap; using defaults 0.40/0.70")
         hover, strong = 0.40, 0.70
 
-    history_high = _integer(raw, "history_cache_high_rounds", 36, 0, 200, warnings)
-    history_low = _integer(raw, "history_cache_low_rounds", 20, 0, 199, warnings)
+    history_high = _integer(raw, "history_cache_high_rounds", 20, 0, 200, warnings)
+    history_low = _integer(raw, "history_cache_low_rounds", 10, 0, 199, warnings)
     if history_high > 0 and (history_low <= 0 or history_low >= history_high):
-        warnings.append("history_cache_low_rounds must be below history_cache_high_rounds; using defaults 36/20")
-        history_high, history_low = 36, 20
+        warnings.append("history_cache_low_rounds must be below history_cache_high_rounds; using defaults 20/10")
+        history_high, history_low = 20, 10
+
+    raw_div_mode = _get(raw, "diversity_mode", DEFAULT_DIVERSITY_MODE)
+    div_mode = normalize_diversity_mode(raw_div_mode, default="")
+    if not div_mode:
+        warnings.append(f"diversity_mode is invalid; using {DEFAULT_DIVERSITY_MODE}")
+        div_mode = DEFAULT_DIVERSITY_MODE
+    div_overrides = parse_group_overrides(_get(raw, "diversity_group_overrides", ()), warnings)
+    multi_cand_count = _integer(raw, "multi_candidate_count", DEFAULT_MULTI_CANDIDATE_COUNT, 2, 3, warnings)
 
     names = _strings(_get(raw, "bot_names", []))
     takeover = _strings(_get(raw, "takeover_groups", []))
@@ -548,6 +566,10 @@ def parse_runtime_config(raw: Any) -> Tuple[RuntimeConfig, tuple[str, ...]]:
         stream_safe_strip_tools=_bool(_get(raw, "stream_safe_strip_tools", False), False),
         history_cache_high_rounds=history_high,
         history_cache_low_rounds=history_low,
+        diversity_mode=div_mode,
+        diversity_group_overrides=div_overrides,
+        multi_candidate_judge_provider=str(_get(raw, "multi_candidate_judge_provider", "") or "").strip(),
+        multi_candidate_count=multi_cand_count,
         force_refine_host_caption=_bool(_get(raw, "force_refine_host_caption", False), False),
         isolate_volatile_system_tail=_bool(_get(raw, "isolate_volatile_system_tail", True), True),
         pending_input_soft_timeout=_number(

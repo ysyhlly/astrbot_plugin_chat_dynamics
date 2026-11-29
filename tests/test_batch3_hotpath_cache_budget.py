@@ -605,9 +605,9 @@ def test_prompt_prefix_cache_stability_across_all_three_sites():
         tools=(),
     )
     assert sys_no_poke == sys_poke
-    assert "本轮可选回应方式" not in sys_poke
-    assert "本轮可选回应方式：text|silent。" in note_no_poke
-    assert "本轮可选回应方式：text|poke|poke_text|silent。" in note_poke
+    assert "本轮可用回应方式" not in sys_poke
+    assert "本轮可用回应方式：纯文字、[SILENT]。" in note_no_poke
+    assert "本轮可用回应方式：纯文字、[POKE]、[SILENT]。" in note_poke
 
 
 # ---------------------------------------------------------------------------

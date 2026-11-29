@@ -1408,7 +1408,7 @@ class PersonaEngine:
         p, turn = self.plugin, item.context
         if self._is_turn_recalled(runtime, item):
             return self._invalid(runtime, item, "message_recalled", stage=stage)
-        if not dynamics_learning.current(runtime, item):
+        if not dynamics_learning.current(runtime, item, force=(stage == "delivery")):
             return self._invalid(runtime, item, "learning_revision_changed", stage=stage)
         scope_enabled = (
             p.is_runtime_scope_enabled(runtime)
@@ -3565,7 +3565,37 @@ class PersonaEngine:
                             culture_context=culture_ctx,
                         )
                         outbound_note = _read_outbound_ledger_note(p, runtime, item, event)
-                        turn_notes = tuple(
+                        from .reply_diversity import (
+                            ReplyDiversityTracker,
+                            extract_diversity_context,
+                            resolve_diversity_mode,
+                            select_best_candidate_llm,
+                            select_best_candidate_local,
+                            should_suppress_diversity,
+                        )
+                        from .reply_request_prompt import internal_reply as _is_internal_reply
+
+                        div_tracker = getattr(p, "diversity_tracker", None)
+                        if div_tracker is None:
+                            div_tracker = getattr(self, "_diversity_tracker", None)
+                            if div_tracker is None:
+                                div_tracker = ReplyDiversityTracker()
+                                self._diversity_tracker = div_tracker
+                        eff_diversity_mode = resolve_diversity_mode(p._runtime_config, runtime.session_key)
+                        try:
+                            _reply_payload_for_div = json.loads(reply_prompt_json)
+                        except (ValueError, TypeError):
+                            _reply_payload_for_div = {}
+                        div_ctx = extract_diversity_context(
+                            _reply_payload_for_div,
+                            session_key=runtime.session_key,
+                            private_direct=bool(item.private_direct),
+                            is_internal=_is_internal_reply(event),
+                            user_text=str(turn.text or ""),
+                        )
+                        div_suppressed, _ = should_suppress_diversity(div_ctx)
+                        chosen_diversity_stance = ""
+                        base_turn_notes = tuple(
                             note for note in (outbound_note, rhythm_sleep_wake_note) if note
                         )
                         generate_kwargs: dict[str, Any] = {
@@ -3576,18 +3606,171 @@ class PersonaEngine:
                             "private_direct": item.private_direct,
                             "deferred_reply_media": deferred_media,
                         }
-                        if turn_notes:
-                            generate_kwargs["turn_notes"] = turn_notes
-                        output = await self.generate_ready(
-                            runtime,
-                            turn,
-                            event,
-                            item.events,
-                            reply_prompt_json,
-                            persona,
-                            provider,
-                            **generate_kwargs,
-                        )
+                        if eff_diversity_mode == "multi_candidate" and not div_suppressed:
+                            cand_count = int(getattr(p._runtime_config, "multi_candidate_count", 3) or 3)
+                            cand_specs = div_tracker.build_multi_candidate_notes(div_ctx, count=cand_count)
+                            if cand_specs:
+                                first_stance, first_note = cand_specs[0]
+                                first_notes = (*base_turn_notes, first_note)
+                                first_out = await self.generate_ready(
+                                    runtime,
+                                    turn,
+                                    event,
+                                    item.events,
+                                    reply_prompt_json,
+                                    persona,
+                                    provider,
+                                    allow_early=False,
+                                    **{**generate_kwargs, "turn_notes": first_notes},
+                                )
+                                first_mode = getattr(first_out, "reply_mode", "") or "text"
+                                if (
+                                    first_out.tool_count == 0
+                                    and not first_out.chains
+                                    and first_mode in {"text", "poke_text"}
+                                    and str(first_out.text or "").strip()
+                                    and len(cand_specs) > 1
+                                ):
+                                    async def _gen_candidate(spec_note: str):
+                                        return await self.generate_ready(
+                                            runtime,
+                                            turn,
+                                            event,
+                                            item.events,
+                                            reply_prompt_json,
+                                            persona,
+                                            provider,
+                                            allow_early=False,
+                                            **{**generate_kwargs, "turn_notes": (*base_turn_notes, spec_note)},
+                                        )
+
+                                    extra_results = await asyncio.gather(
+                                        *(_gen_candidate(note) for _, note in cand_specs[1:]),
+                                        return_exceptions=True,
+                                    )
+                                    valid_entries = [(first_stance, first_out)]
+                                    for (st_name, _), res in zip(cand_specs[1:], extra_results):
+                                        if (
+                                            not isinstance(res, BaseException)
+                                            and getattr(res, "tool_count", 0) == 0
+                                            and not getattr(res, "chains", None)
+                                            and (getattr(res, "reply_mode", "") or "text") in {"text", "poke_text"}
+                                            and str(getattr(res, "text", "") or "").strip()
+                                        ):
+                                            valid_entries.append((st_name, res))
+                                    if len(valid_entries) > 1:
+                                        recent_snaps = div_tracker.get_window(runtime.session_key).snapshot_list()
+                                        cand_texts = [str(o.text or "") for _, o in valid_entries]
+                                        cand_stances = [st for st, _ in valid_entries]
+                                        judge_id = str(getattr(p._runtime_config, "multi_candidate_judge_provider", "") or "").strip()
+                                        judge_provider = (
+                                            p.context.get_provider_by_id(judge_id)
+                                            if judge_id and hasattr(p, "context") and callable(getattr(p.context, "get_provider_by_id", None))
+                                            else None
+                                        )
+                                        if judge_provider is not None:
+                                            picked_idx, _, _ = await select_best_candidate_llm(
+                                                judge_provider,
+                                                cand_texts,
+                                                recent_snaps,
+                                                ctx=div_ctx,
+                                                stances=cand_stances,
+                                            )
+                                        else:
+                                            picked_idx, _ = select_best_candidate_local(
+                                                cand_texts,
+                                                recent_snaps,
+                                                ctx=div_ctx,
+                                                stances=cand_stances,
+                                            )
+                                        chosen_diversity_stance, output = valid_entries[picked_idx]
+                                        p._metric("diversity_multi_candidate")
+                                    else:
+                                        chosen_diversity_stance, output = first_stance, first_out
+                                else:
+                                    chosen_diversity_stance, output = first_stance, first_out
+                            else:
+                                if base_turn_notes:
+                                    generate_kwargs["turn_notes"] = base_turn_notes
+                                output = await self.generate_ready(
+                                    runtime,
+                                    turn,
+                                    event,
+                                    item.events,
+                                    reply_prompt_json,
+                                    persona,
+                                    provider,
+                                    **generate_kwargs,
+                                )
+                        else:
+                            div_note = ""
+                            if eff_diversity_mode != "off" and not div_suppressed:
+                                div_note, chosen_diversity_stance = div_tracker.build_turn_hint(
+                                    div_ctx, mode=eff_diversity_mode
+                                )
+                            turn_notes = tuple(note for note in (*base_turn_notes, div_note) if note)
+                            if turn_notes:
+                                generate_kwargs["turn_notes"] = turn_notes
+                            use_guarded_retry = eff_diversity_mode == "guarded_retry" and not div_suppressed
+                            output = await self.generate_ready(
+                                runtime,
+                                turn,
+                                event,
+                                item.events,
+                                reply_prompt_json,
+                                persona,
+                                provider,
+                                allow_early=not use_guarded_retry,
+                                **generate_kwargs,
+                            )
+                            out_mode = getattr(output, "reply_mode", "") or "text"
+                            if (
+                                use_guarded_retry
+                                and output.tool_count == 0
+                                and not output.chains
+                                and not getattr(output, "stream_prefix", "")
+                                and out_mode in {"text", "text_meme", "poke_text"}
+                                and str(output.text or "").strip()
+                            ):
+                                collision = div_tracker.check_collision(
+                                    runtime.session_key,
+                                    str(output.text or ""),
+                                    ctx=div_ctx,
+                                    reply_mode=out_mode,
+                                )
+                                if collision.collided and collision.retry_hint:
+                                    p._metric("diversity_guarded_retry")
+                                    try:
+                                        retry_kwargs = dict(generate_kwargs)
+                                        retry_kwargs["turn_notes"] = (*turn_notes, collision.retry_hint)
+                                        retry_output = await self.generate_ready(
+                                            runtime,
+                                            turn,
+                                            event,
+                                            item.events,
+                                            reply_prompt_json,
+                                            persona,
+                                            provider,
+                                            allow_early=True,
+                                            **retry_kwargs,
+                                        )
+                                        retry_mode = getattr(retry_output, "reply_mode", "") or "text"
+                                        if (
+                                            retry_mode in {"text", "text_meme", "poke_text"}
+                                            and str(retry_output.text or "").strip()
+                                        ):
+                                            retry_collision = div_tracker.check_collision(
+                                                runtime.session_key,
+                                                str(retry_output.text or ""),
+                                                ctx=div_ctx,
+                                                reply_mode=retry_mode,
+                                            )
+                                            if not retry_collision.collided or retry_collision.score <= collision.score:
+                                                output = retry_output
+                                        elif retry_mode in {"meme_only", "poke", "poke_meme", "silent", "narration"}:
+                                            output = retry_output
+                                    except Exception:
+                                        pass
                     except ModelReplyFailure as exc:
                         p._metric("native_agent_failed")
                         record_outcome(runtime, item, outcomes.mark_generation_failed, exc.reason_code)
@@ -4232,6 +4415,19 @@ class PersonaEngine:
                                 pass
                 if not fragments:
                     record_outcome(runtime, item, outcomes.mark_generation_failed, "empty_reply")
+                elif verbal_delivered and not item.private_direct:
+                    try:
+                        _rec_tracker = getattr(p, "diversity_tracker", None) or getattr(self, "_diversity_tracker", None)
+                        if _rec_tracker is not None:
+                            _rec_tracker.record_reply(
+                                runtime.session_key,
+                                "\n\n".join(verbal_delivered),
+                                reply_mode=reply_mode or "text",
+                                stance=chosen_diversity_stance if "chosen_diversity_stance" in locals() else "",
+                                timestamp=p.time_service.time(),
+                            )
+                    except Exception:
+                        pass
             finally:
                 if first_sentence_marked:
                     fs_map = getattr(runtime, "reply_first_sentence_sent", None)

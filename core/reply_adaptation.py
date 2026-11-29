@@ -21,6 +21,34 @@ SCENE_GUIDANCE = "scene_patterns 为同群表达参考，仅在贴合当前语�
 
 PROFILE_CATEGORIES = {"style", "typing_habit", "preference", "expression_example"}
 SCOPE_KEYS = ("platform", "umo", "persona_id", "instance_id")
+_GUARD_COALESCE_TTL_SECONDS = 0.25
+_STREAM_GUARD_INTERVAL_SECONDS = 0.5
+
+
+class _CoalescedCheck:
+    """Coalesce back-to-back True checks within a tiny TTL; never cache False; supports force=True."""
+
+    def __init__(self, fn, *, ttl: float = _GUARD_COALESCE_TTL_SECONDS, initial_ok: bool = False):
+        self._fn = fn
+        self._ttl = max(0.0, float(ttl))
+        self._last_ok_mono = time.monotonic() if initial_ok else 0.0
+
+    def __call__(self, *, force: bool = False) -> bool:
+        now = time.monotonic()
+        if not force and self._last_ok_mono > 0.0 and (now - self._last_ok_mono) < self._ttl:
+            return True
+        ok = bool(self._fn())
+        self._last_ok_mono = now if ok else 0.0
+        return ok
+
+
+def _invoke_guard(guard, *, force: bool = False) -> bool:
+    if force:
+        try:
+            return bool(guard(force=True))
+        except TypeError:
+            pass
+    return bool(guard())
 
 
 def split_prompt(prompt):
@@ -323,7 +351,7 @@ def compose(material, managed, payload, packet, host, event, persona):
         result.pop("horizons", None)
     learned = []
 
-    def guard():
+    def guard(*, force: bool = False):
         return True
 
     projection_status = "unavailable"
@@ -334,20 +362,31 @@ def compose(material, managed, payload, packet, host, event, persona):
     current_expression_request = []
     if isinstance(packet, dict) and type(packet.get("schema_version")) is int and packet.get("schema_version") == 1:
         character = managed.get("character", {})
+        logical_persona_id = str(
+            getattr(persona, "persona_id", "")
+            or (scope.get("persona_id") if isinstance(scope, dict) else "")
+            or (character.get("persona_id") if isinstance(character, dict) else "")
+            or ""
+        ).strip()
+        native_prompt = str(getattr(persona, "prompt", ""))
         prompt = (
             character["core_prompt"] + "\n" + str(character.get("group_rules", ""))
             if isinstance(character, dict) and isinstance(character.get("core_prompt"), str)
-            else str(getattr(persona, "prompt", ""))
+            else native_prompt
         )
-        expected = hashlib.sha256((str(getattr(persona, "persona_id", "")) + "\0" + prompt).encode()).hexdigest()
-        valid_identity = (
+        expected = hashlib.sha256((logical_persona_id + "\0" + prompt).encode()).hexdigest()
+        expected_native = hashlib.sha256((logical_persona_id + "\0" + native_prompt).encode()).hexdigest()
+        same_scope_and_member = (
             packet.get("scope") == getattr(event, "unified_msg_origin", None)
             and packet.get("member") == speaker
-            and packet.get("persona") == expected
             and (not scope or _same_scope(packet.get("character_scope"), scope))
         )
+        valid_identity = same_scope_and_member and packet.get("persona") == expected
         source = dynamics_learning.provider(host) if host is not None else None
         authorization = {k: packet.get(k) for k in ("scope", "persona", "member", "baseline", "host_version")}
+        expr_authorization = dict(authorization)
+        if logical_persona_id:
+            expr_authorization["persona_id"] = logical_persona_id
         versions = packet.get("versions", [])
 
         def source_current():
@@ -368,31 +407,43 @@ def compose(material, managed, payload, packet, host, event, persona):
         if valid_identity and source_current() and isinstance(packet.get("items"), list):
             learned, kept, filtered = filter_learning_items(host, event, packet["items"], scope, speaker, versions)
             if versions or learned:
+                learning_check = _CoalescedCheck(lambda: source_current() and filtered() == kept, initial_ok=True)
 
-                def guard():
-                    return source_current() and filtered() == kept
+                def guard(*, force: bool = False):
+                    return learning_check(force=force)
 
             projection_status = "available" if learned else "empty_or_filtered"
+
+        # Scene & expression_style packets bind by logical persona_id (with SHA256 fallback)
+        # so prompt text edits or managed core_prompt vs native prompt differences never silence style.
+        expr_identity_ok = same_scope_and_member and (
+            packet.get("persona") in {expected, expected_native}
+            or bool(logical_persona_id and packet.get("persona_id") == logical_persona_id)
+        )
+        if (valid_identity and source_current()) or (expr_identity_ok and source is not None and dynamics_learning.provider(host) is source):
             scene_packet = packet.get("scene_selection")
             if isinstance(scene_packet, dict):
                 from .integrations.scene_learning import current as scene_current
                 from .integrations.scene_learning import validate as validate_scene
 
                 try:
-                    validate_scene(scene_packet, authorization)
+                    validate_scene(scene_packet, expr_authorization)
                     if scene_current(source, scene_packet):
                         scene_rows, scene_kept, scene_filtered = filter_learning_items(
                             host, event, scene_packet["items"], scope, speaker, scene_packet["versions"]
                         )
                         base_guard = guard
-
-                        def guard():
-                            return (
-                                base_guard()
-                                and dynamics_learning.provider(host) is source
+                        scene_check = _CoalescedCheck(
+                            lambda: (
+                                dynamics_learning.provider(host) is source
                                 and scene_current(source, scene_packet)
                                 and scene_filtered() == scene_kept
-                            )
+                            ),
+                            initial_ok=True,
+                        )
+
+                        def guard(*, force: bool = False):
+                            return _invoke_guard(base_guard, force=force) and scene_check(force=force)
 
                         scene_trace = scene_packet.get("trace")
                 except (ValueError, TypeError, KeyError):
@@ -410,7 +461,7 @@ def compose(material, managed, payload, packet, host, event, persona):
                 )
 
                 try:
-                    validate_style(style_packet, authorization)
+                    validate_style(style_packet, expr_authorization)
                     if style_current(source, style_packet):
                         style_enabled = True
                         style_rows, style_kept, style_filtered = filter_learning_items(
@@ -418,14 +469,17 @@ def compose(material, managed, payload, packet, host, event, persona):
                         )
                         expression_base_guard = guard
                         if style_packet["items"]:
-
-                            def guard():
-                                return (
-                                    expression_base_guard()
-                                    and dynamics_learning.provider(host) is source
+                            style_check = _CoalescedCheck(
+                                lambda: (
+                                    dynamics_learning.provider(host) is source
                                     and style_current(source, style_packet)
                                     and style_filtered() == style_kept
-                                )
+                                ),
+                                initial_ok=True,
+                            )
+
+                            def guard(*, force: bool = False):
+                                return _invoke_guard(expression_base_guard, force=force) and style_check(force=force)
 
                         current_expression_request = style_corrections(str(conversation.get("text", "")))
                         if style_rows:
@@ -484,8 +538,8 @@ def compose(material, managed, payload, packet, host, event, persona):
     if "horizons" in result and host is not None:
         prior_guard = guard
 
-        def guard():
-            return prior_guard() and dynamics_horizons.provider(host) is horizons_source
+        def guard(*, force: bool = False):
+            return _invoke_guard(prior_guard, force=force) and dynamics_horizons.provider(host) is horizons_source
 
     return result, guard
 
@@ -503,7 +557,13 @@ def usage(material, omitted=()):
             {
                 **{k: row.get(k) for k in ("source_id", "category", "revision", "source_umo")},
                 **(
-                    {"example_ids": [v["id"] for v in row["value"].get("examples", [])]}
+                    {
+                        "example_ids": [
+                            str(v.get("sample_id") or v.get("id") or "")
+                            for v in row["value"].get("examples", [])
+                            if isinstance(v, dict) and (v.get("sample_id") or v.get("id"))
+                        ]
+                    }
                     if row.get("category") == "expression_style"
                     else {}
                 ),
@@ -592,15 +652,19 @@ def log_measurement(diagnostic):
 class ReplyGuardProvider:
     """The unmanaged fallback still checks approval and boundary revisions."""
 
-    def __init__(self, provider, guard, provenance, reporter=None):
+    def __init__(self, provider, guard, provenance, reporter=None, *, stream_guard_interval: float = _STREAM_GUARD_INTERVAL_SECONDS):
         self.provider, self.guard, self.provenance = provider, guard, provenance
         self.reporter = reporter
+        self.stream_guard_interval = max(0.0, float(stream_guard_interval))
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
 
+    def _guard_ok(self, *, force: bool = False) -> bool:
+        return _invoke_guard(self.guard, force=force)
+
     def check(self, kwargs):
-        if not self.guard():
+        if not self._guard_ok(force=False):
             raise member_boundary.BoundaryCancelled("reply_learning_invalidated")
         diagnostic = measure(kwargs.get("contexts"), self.provenance)
         log_measurement(diagnostic)
@@ -613,18 +677,24 @@ class ReplyGuardProvider:
     async def text_chat(self, *args, **kwargs):
         self.check(kwargs)
         result = await self.provider.text_chat(*args, **kwargs)
-        if not self.guard():
+        if not self._guard_ok(force=True):
             raise member_boundary.BoundaryCancelled("reply_learning_invalidated")
         return result
 
     async def text_chat_stream(self, *args, **kwargs):
         self.check(kwargs)
+        last_check = time.monotonic()
         stream = self.provider.text_chat_stream(*args, **kwargs)
         try:
             async for response in stream:
-                if not self.guard():
-                    raise member_boundary.BoundaryCancelled("reply_learning_invalidated")
+                now = time.monotonic()
+                if self.stream_guard_interval <= 0.0 or (now - last_check) >= self.stream_guard_interval:
+                    if not self._guard_ok(force=True):
+                        raise member_boundary.BoundaryCancelled("reply_learning_invalidated")
+                    last_check = now
                 yield response
+            if not self._guard_ok(force=True):
+                raise member_boundary.BoundaryCancelled("reply_learning_invalidated")
         finally:
             close = getattr(stream, "aclose", None)
             if close:

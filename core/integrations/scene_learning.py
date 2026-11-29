@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from copy import deepcopy
@@ -69,10 +70,36 @@ def labels(raw):
     return result
 
 
+def _scene_persona_matches(packet, scope):
+    p_pid = str(packet.get('persona_id') or '').strip()
+    s_pid = str(scope.get('persona_id') or '').strip()
+    if p_pid and s_pid:
+        return p_pid == s_pid
+    return packet.get('persona') == scope.get('persona')
+
+
+def _scene_accepts_persona_id(source):
+    try:
+        caps = source.learning_capabilities().get('capabilities', [])
+        if 'expression_style_v2' in caps:
+            return True
+    except Exception:
+        pass
+    fn = getattr(source, 'get_scene_context', None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+        return 'persona_id' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (ValueError, TypeError):
+        return False
+
+
 def validate(packet, scope):
     if not isinstance(packet, dict) or packet.get('schema_version') != 1:
         raise ValueError('invalid scene packet')
-    if any(packet.get(k) != scope.get(k) for k in ('scope', 'persona', 'member')) or ':GroupMessage:' not in scope['scope']:
+    if (packet.get('scope') != scope.get('scope') or packet.get('member') != scope.get('member')
+            or not _scene_persona_matches(packet, scope) or ':GroupMessage:' not in scope['scope']):
         raise ValueError('scene scope mismatch')
     items = packet.get('items')
     if not isinstance(items, list) or len(items) > 1 or len(json.dumps(packet, ensure_ascii=False, allow_nan=False)) > 4000:
@@ -96,8 +123,13 @@ def current(source, packet):
         if 'scene_learning_v1' not in source.learning_capabilities().get('capabilities', []):
             return False
         scope = {k: packet[k] for k in ('scope', 'persona', 'member')}
+        if packet.get('persona_id'):
+            scope['persona_id'] = str(packet['persona_id'])
         frozen = [{k: r[k] for k in ('source_id', 'revision')} for r in packet['items']]
-        latest = validate(source.get_scene_context(**scope, frozen=frozen), scope)
+        call_kwargs = {k: scope[k] for k in ('scope', 'persona', 'member')}
+        if scope.get('persona_id') and _scene_accepts_persona_id(source):
+            call_kwargs['persona_id'] = scope['persona_id']
+        latest = validate(source.get_scene_context(**call_kwargs, frozen=frozen), scope)
         return latest['items'] == packet['items']
     except Exception:
         return False
@@ -174,8 +206,17 @@ async def prepare(prompt, runtime, item):
                                         'elapsed_ms': round((time.monotonic() - started) * 1000)})
             if bridge.provider(host) is not source or not capture.is_current():
                 return bridge.augment_reply(prompt, runtime, item)
-            packet = validate(source.get_scene_context(**capture.scope, scene=scene, query=capture.query), capture.scope)
+            persona_id = str(getattr(capture, 'persona_id', '') or '').strip()
+            call_scope = dict(capture.scope)
+            validate_scope = dict(capture.scope)
+            if persona_id:
+                validate_scope['persona_id'] = persona_id
+                if _scene_accepts_persona_id(source):
+                    call_scope['persona_id'] = persona_id
+            packet = validate(source.get_scene_context(**call_scope, scene=scene, query=capture.query), validate_scope)
             if packet['items']:
+                if persona_id:
+                    trace['persona_id'] = persona_id
                 capture.scene_packet = {**packet, 'trace': trace, 'scene': scene}
             report(source, {**trace, 'stage': 'selected', 'refs': [{k: r[k] for k in ('source_id', 'revision')} for r in packet['items']]})
     except Exception:

@@ -16,10 +16,11 @@ _LM_PART_COUNTERS = ("text", "think", "image_url", "audio_url",
                      "other_known_nontext", "unrecognized")
 _LM_MEASUREMENT_COUNTER_MAX = 10000
 
-DEFAULT_HISTORY_CACHE_HIGH_ROUNDS = 36
-DEFAULT_HISTORY_CACHE_LOW_ROUNDS = 20
+DEFAULT_HISTORY_CACHE_HIGH_ROUNDS = 20
+DEFAULT_HISTORY_CACHE_LOW_ROUNDS = 10
 DEFAULT_HISTORY_CHUNK_SIZE = 8
 DEFAULT_RECENT_IMAGE_TAIL_ROUNDS = 6
+DEFAULT_DECOUPLE_KEEP_RECENT_ROUNDS = 3
 _HISTORY_WATERMARK_MAX_SESSIONS = 256
 _HISTORY_CACHE_WATERMARKS: OrderedDict[str, dict] = OrderedDict()
 
@@ -1215,6 +1216,122 @@ def _history_without_unverified_assistant(
     return result, diagnostic
 
 
+def _decouple_round_messages(round_messages):
+    """Return a copy of round_messages with assistant text thinned/de-clichéd."""
+    from .reply_diversity import decouple_historical_assistant_text
+
+    out = []
+    changed = False
+    for message in round_messages:
+        if message.get("role") != "assistant":
+            out.append(message)
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            thinned = decouple_historical_assistant_text(content)
+            if thinned and thinned != content:
+                updated = dict(message)
+                updated["content"] = thinned
+                out.append(updated)
+                changed = True
+                continue
+        elif isinstance(content, list):
+            new_parts = []
+            part_changed = False
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip():
+                    thinned = decouple_historical_assistant_text(part["text"])
+                    if thinned and thinned != part["text"]:
+                        new_parts.append({**part, "text": thinned})
+                        part_changed = True
+                        continue
+                new_parts.append(part)
+            if part_changed:
+                updated = dict(message)
+                updated["content"] = new_parts
+                out.append(updated)
+                changed = True
+                continue
+        out.append(message)
+    return out, changed
+
+
+def decouple_contexts_assistant_turns(
+    contexts,
+    *,
+    keep_recent_rounds: int = DEFAULT_DECOUPLE_KEEP_RECENT_ROUNDS,
+    protected_indices=(),
+):
+    """Thin/de-cliché older assistant turns in a provider-only copy of contexts.
+
+    Preserves the latest `keep_recent_rounds` assistant turns untouched, never touches
+    protected indices (e.g. persona few-shot examples) or tool-call messages, and
+    never mutates the caller's list.
+    """
+    from .reply_diversity import decouple_historical_assistant_text
+
+    if not isinstance(contexts, list) or not contexts:
+        return copy.deepcopy(contexts), 0
+    protected = set(protected_indices or ())
+    keep = max(0, int(keep_recent_rounds))
+    result = copy.deepcopy(contexts)
+
+    assistant_indices = []
+    for idx, msg in enumerate(result):
+        if idx in protected:
+            continue
+        is_dict = isinstance(msg, dict)
+        role = msg.get("role") if is_dict else getattr(msg, "role", None)
+        if role != "assistant":
+            continue
+        if (is_dict and msg.get("tool_calls")) or (not is_dict and getattr(msg, "tool_calls", None)):
+            continue
+        if (is_dict and msg.get("_no_save") is True) or (not is_dict and getattr(msg, "_no_save", False) is True):
+            continue
+        assistant_indices.append(idx)
+
+    target_indices = assistant_indices[:-keep] if keep > 0 else assistant_indices
+    decoupled = 0
+    for idx in target_indices:
+        msg = result[idx]
+        is_dict = isinstance(msg, dict)
+        content = msg.get("content") if is_dict else getattr(msg, "content", None)
+        if isinstance(content, str) and content.strip():
+            thinned = decouple_historical_assistant_text(content)
+            if thinned and thinned != content:
+                if is_dict:
+                    msg["content"] = thinned
+                else:
+                    msg.content = thinned
+                decoupled += 1
+        elif isinstance(content, list):
+            changed = False
+            new_parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip():
+                    thinned = decouple_historical_assistant_text(part["text"])
+                    if thinned and thinned != part["text"]:
+                        new_parts.append({**part, "text": thinned})
+                        changed = True
+                        continue
+                elif not isinstance(part, dict) and isinstance(getattr(part, "text", None), str) and getattr(part, "text", "").strip():
+                    thinned = decouple_historical_assistant_text(part.text)
+                    if thinned and thinned != part.text:
+                        copied = copy.copy(part)
+                        copied.text = thinned
+                        new_parts.append(copied)
+                        changed = True
+                        continue
+                new_parts.append(part)
+            if changed:
+                if is_dict:
+                    msg["content"] = new_parts
+                else:
+                    msg.content = new_parts
+                decoupled += 1
+    return result, decoupled
+
+
 def _evidence_history_view(
     contexts,
     raw_prefix,
@@ -1230,6 +1347,8 @@ def _evidence_history_view(
     chunk_size: int = DEFAULT_HISTORY_CHUNK_SIZE,
     recent_image_tail_rounds: int = DEFAULT_RECENT_IMAGE_TAIL_ROUNDS,
     watermark_store: dict | None = None,
+    decouple_assistant_style: bool = False,
+    decouple_keep_recent_rounds: int = DEFAULT_DECOUPLE_KEEP_RECENT_ROUNDS,
 ):
     result = copy.deepcopy(contexts)
     prefix_count = spans[-1][1] if spans else 0
@@ -1242,6 +1361,7 @@ def _evidence_history_view(
         watermark_store=watermark_store,
     )
     strip_before_abs = _strip_before_boundary(abs_end, chunk_size, recent_image_tail_rounds)
+    decouple_cutoff_abs = abs_end - max(0, int(decouple_keep_recent_rounds)) if decouple_assistant_style else -1
     diagnostic = {
         "evidence_projection": "active",
         "converted_rounds": 0,
@@ -1251,6 +1371,8 @@ def _evidence_history_view(
     }
     replacements = []
     converted_groups: set[int] = set()
+    decoupled_rounds = 0
+    allow_decouple = decouple_assistant_style and evidence_view.get("purpose") != "history_quote"
     for gi, (raw_start, raw_end, messages) in enumerate(groups):
         if gi in dropped_groups:
             continue
@@ -1294,6 +1416,32 @@ def _evidence_history_view(
             diagnostic["bypassed_rounds"] += 1
             diagnostic["bypass_reasons"][state] = diagnostic["bypass_reasons"].get(state, 0) + 1
             continue
+        abs_idx = kept_abs_by_group.get(gi)
+        if allow_decouple and abs_idx is not None and abs_idx < decouple_cutoff_abs:
+            try:
+                from .reply_diversity import decouple_historical_assistant_text
+
+                prefix_tag = "CHAT_DYNAMICS_EVIDENCE_HISTORY_V1\n"
+                suffix_tag = "\nEND_CHAT_DYNAMICS_EVIDENCE_HISTORY_V1"
+                raw_content = source.get("content", "")
+                if raw_content.startswith(prefix_tag) and raw_content.endswith(suffix_tag):
+                    ev_payload = json.loads(raw_content[len(prefix_tag):-len(suffix_tag)])
+                    ev_msgs = ev_payload.get("messages", [])
+                    ev_changed = False
+                    for ev_m in ev_msgs:
+                        if isinstance(ev_m, dict) and ev_m.get("speaker") == "historical_persona_projection" and isinstance(ev_m.get("content"), str):
+                            thinned = decouple_historical_assistant_text(ev_m["content"])
+                            if thinned and thinned != ev_m["content"]:
+                                ev_m["content"] = thinned
+                                ev_changed = True
+                    if ev_changed:
+                        source = {
+                            "role": "user",
+                            "content": prefix_tag + json.dumps(ev_payload, ensure_ascii=False, separators=(",", ":")) + suffix_tag,
+                        }
+                        decoupled_rounds += 1
+            except Exception:
+                pass
         # Keep each projected round as an immutable, append-only CHAT_DYNAMICS_EVIDENCE_HISTORY_V1
         # message so prior turns never mutate when new rounds arrive (prefix cache stability).
         replacements.append((start, end, source, result[start]))
@@ -1322,6 +1470,7 @@ def _evidence_history_view(
     diagnostic["history_stripped_images"] = stripped_images
     diagnostic["history_chunk_size"] = chunk_size
     diagnostic["history_characters_saved"] = chars_saved
+    diagnostic["history_decoupled_rounds"] = decoupled_rounds
     return result, diagnostic
 
 
@@ -1388,16 +1537,30 @@ def history_view(
     chunk_size: int = DEFAULT_HISTORY_CHUNK_SIZE,
     recent_image_tail_rounds: int = DEFAULT_RECENT_IMAGE_TAIL_ROUNDS,
     watermark_store: dict | None = None,
+    decouple_assistant_style: bool = False,
+    decouple_keep_recent_rounds: int = DEFAULT_DECOUPLE_KEEP_RECENT_ROUNDS,
 ):
     """Project complete, plain chat history in a provider-only deep copy."""
     diagnostic = {"version": HISTORY_PROJECTION_VERSION, "boundary_state": "bypass",
                   "boundary_reason": "boundary_missing", "converted_rounds": 0,
-                  "bypassed_rounds": 0, "bypass_reasons": {}}
+                  "bypassed_rounds": 0, "bypass_reasons": {}, "history_decoupled_rounds": 0}
     if not isinstance(contexts, list) or not isinstance(boundary, dict):
+        if decouple_assistant_style and isinstance(contexts, list):
+            decoupled_ctx, decoupled_count = decouple_contexts_assistant_turns(
+                contexts, keep_recent_rounds=decouple_keep_recent_rounds
+            )
+            diagnostic["history_decoupled_rounds"] = decoupled_count
+            return decoupled_ctx, diagnostic
         return copy.deepcopy(contexts), diagnostic
     diagnostic["boundary_state"] = str(boundary.get("state", "bypass"))
     diagnostic["boundary_reason"] = str(boundary.get("reason", ""))[:80]
     if boundary.get("state") != "aligned":
+        if decouple_assistant_style:
+            decoupled_ctx, decoupled_count = decouple_contexts_assistant_turns(
+                contexts, keep_recent_rounds=decouple_keep_recent_rounds
+            )
+            diagnostic["history_decoupled_rounds"] = decoupled_count
+            return decoupled_ctx, diagnostic
         return copy.deepcopy(contexts), diagnostic
     if "protected_raw_indices" not in boundary:
         diagnostic["boundary_state"] = "bypass"
@@ -1441,7 +1604,16 @@ def history_view(
         if type(offset) is not int or offset < 0:
             offset = 0
         return _evidence_history_view(
-            contexts, raw_prefix, spans, groups, boundary["evidence_view"], protected, offset, **cache_kwargs
+            contexts,
+            raw_prefix,
+            spans,
+            groups,
+            boundary["evidence_view"],
+            protected,
+            offset,
+            decouple_assistant_style=decouple_assistant_style,
+            decouple_keep_recent_rounds=decouple_keep_recent_rounds,
+            **cache_kwargs,
         )
     if boundary.get("evidence_required"):
         return _history_without_unverified_assistant(
@@ -1457,8 +1629,10 @@ def history_view(
         watermark_store=watermark_store,
     )
     strip_before_abs = _strip_before_boundary(abs_end, chunk_size, recent_image_tail_rounds)
+    decouple_cutoff_abs = abs_end - max(0, int(decouple_keep_recent_rounds)) if decouple_assistant_style else -1
     operations = []
     converted_groups: set[int] = set()
+    decoupled_rounds = 0
     for gi, (raw_start, raw_end, messages) in enumerate(groups):
         if gi in dropped_groups:
             continue
@@ -1475,7 +1649,13 @@ def history_view(
             if (len(context_messages) == len(messages) and all(isinstance(message, dict) for message in context_messages) and
                     [message.get("role") for message in context_messages] == [m.get("role") for m in messages] and
                     [message.get("content") for message in context_messages] == [m.get("content") for m in messages]):
-                operations.append((start, end, messages, result[start]))
+                out_messages = messages
+                abs_idx = kept_abs_by_group.get(gi)
+                if decouple_assistant_style and abs_idx is not None and abs_idx < decouple_cutoff_abs:
+                    out_messages, changed = _decouple_round_messages(messages)
+                    if changed:
+                        decoupled_rounds += 1
+                operations.append((start, end, out_messages, result[start]))
                 converted_groups.add(gi)
                 diagnostic["converted_rounds"] += 1
                 continue
@@ -1509,6 +1689,7 @@ def history_view(
     diagnostic["history_stripped_images"] = stripped_images
     diagnostic["history_chunk_size"] = chunk_size
     diagnostic["history_characters_saved"] = chars_saved
+    diagnostic["history_decoupled_rounds"] = decoupled_rounds
     return result, diagnostic
 
 
@@ -1564,6 +1745,8 @@ class HistoryViewProvider:
         chunk_size=DEFAULT_HISTORY_CHUNK_SIZE,
         recent_image_tail_rounds=DEFAULT_RECENT_IMAGE_TAIL_ROUNDS,
         watermark_store=None,
+        decouple_assistant_style=False,
+        decouple_keep_recent_rounds=DEFAULT_DECOUPLE_KEEP_RECENT_ROUNDS,
     ):
         self.provider = provider
         self.boundary_callback = boundary_callback
@@ -1579,6 +1762,8 @@ class HistoryViewProvider:
         self.chunk_size = chunk_size
         self.recent_image_tail_rounds = recent_image_tail_rounds
         self.watermark_store = watermark_store
+        self.decouple_assistant_style = bool(decouple_assistant_style)
+        self.decouple_keep_recent_rounds = max(0, int(decouple_keep_recent_rounds))
         self._skip_next_history_projection = ""
     def __getattr__(self,name):return getattr(self.provider,name)
     @property
@@ -1621,6 +1806,8 @@ class HistoryViewProvider:
                     chunk_size=self.chunk_size,
                     recent_image_tail_rounds=self.recent_image_tail_rounds,
                     watermark_store=self.watermark_store,
+                    decouple_assistant_style=self.decouple_assistant_style,
+                    decouple_keep_recent_rounds=self.decouple_keep_recent_rounds,
                 )
             if isinstance(self.diagnostic_state.get("member_boundary"), dict):
                 diagnostic["member_boundary"] = copy.deepcopy(self.diagnostic_state["member_boundary"])

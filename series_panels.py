@@ -646,6 +646,44 @@ def _sanitize_shared_config(raw: dict) -> dict:
     return cleaned
 
 
+def _is_unregistered_star_stub(row) -> bool:
+    """Return True for a helper-class StarMetadata stub left by Star.__init_subclass__.
+
+    When a plugin entry class subclasses a ``Star`` base defined in a submodule
+    (e.g. ``class Main(SteamStatusMonitorV3)``), AstrBot's ``Star.__init_subclass__``
+    registers a second ``StarMetadata`` for the base class with default
+    ``activated=True``, ``star_cls=None``, no ``name``/``root_dir_name``/``module``,
+    and only ``star_cls_type`` + ``module_path``. Even when the plugin itself is
+    disabled, that uninstantiated stub stays in ``star_registry`` and must not be
+    treated as a loaded or active plugin.
+    """
+    return (
+        _extract_owner(row) is None
+        and not value(row, "name")
+        and not value(row, "root_dir_name")
+        and value(row, "module") is None
+        and value(row, "star_cls_type") is not None
+    )
+
+
+def _row_has_owner_field(row) -> bool:
+    if isinstance(row, dict):
+        return any(k in row for k in ("star_cls", "star", "plugin", "star_cls_type"))
+    return any(
+        hasattr(row, k) for k in ("star_cls", "star", "plugin", "star_cls_type")
+    )
+
+
+def _is_active_conflict_row(row) -> bool:
+    if value(row, "activated", False) is not True:
+        return False
+    if _extract_owner(row) is not None:
+        return True
+    if _row_has_owner_field(row):
+        return False
+    return bool(value(row, "name") or value(row, "root_dir_name"))
+
+
 def _iter_registered_entries(context) -> list[tuple[set[str], object]]:
     if context is None:
         return []
@@ -669,7 +707,11 @@ def _iter_registered_entries(context) -> list[tuple[set[str], object]]:
             entries = [("", row) for row in raw]
         except TypeError:
             return []
-    return [(registered_names(key, row), row) for key, row in entries]
+    return [
+        (registered_names(key, row), row)
+        for key, row in entries
+        if not _is_unregistered_star_stub(row)
+    ]
 
 
 def _find_chat_dynamics_owner(context):
@@ -1325,7 +1367,7 @@ def presence(context, current, root=None, *, force_refresh: bool = False):
     active_ids = {
         identity
         for names, row in registered_entries
-        if value(row, "activated", False) is True
+        if _is_active_conflict_row(row)
         for identity in names
     }
     conflicts = [
