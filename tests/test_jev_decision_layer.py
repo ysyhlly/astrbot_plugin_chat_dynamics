@@ -65,6 +65,7 @@ def jev_plugin(monkeypatch):
         "base_thinking_delay": 0,
         "debounce_base_cooldown": 10,
         "daily_rhythm_enabled": False,
+        "diversity_mode": "off",
     })
     bridge = BridgeDouble()
     p.persona_engine.bridge = bridge

@@ -298,6 +298,8 @@ _METRIC_NAMES = (
     # had to fall back to the local plan because no answer was usable.
     "jev_decision",
     "jev_unavailable",
+    "diversity_guarded_retry",
+    "diversity_multi_candidate",
     "llm_decision",
     "llm_unavailable",
     # Recorded outside this tuple before, which meant they were persisted and then

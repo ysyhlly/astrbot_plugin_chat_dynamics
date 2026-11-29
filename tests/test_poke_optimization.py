@@ -623,32 +623,32 @@ def test_assemble_reply_prompts_7_mode_matrix():
 
     # 1. plan=None, poke_supported=False -> mode hint lives in volatile turn note (preserves system_prompt cache)
     sys1, turn1 = _assemble(poke_supported=False)
-    assert "本轮可选回应方式：text|silent。" in turn1
-    assert "本轮可选回应方式：" not in sys1
+    assert "本轮可用回应方式：纯文字、[SILENT]。" in turn1
+    assert "本轮可用回应方式：" not in sys1
 
     # 2. plan=None, poke_supported=True -> system_prompt remains byte-identical across poke_supported flip
     sys2, turn2 = _assemble(poke_supported=True)
-    assert "本轮可选回应方式：text|poke|poke_text|silent。" in turn2
-    assert "本轮可选回应方式：" not in sys2
+    assert "本轮可用回应方式：纯文字、[POKE]、[SILENT]。" in turn2
+    assert "本轮可用回应方式：" not in sys2
     assert sys1 == sys2
-    assert "poke_target_uid" in sys2
+    assert "[POKE:<uid>]" in sys2
 
     # 3. 3-tuple visual_media policy WITH candidates & _reply_actions_v1=True + poke_supported=True
     plan_with = SimpleNamespace(_reply_actions_v1=True, candidates=[{"path": "/tmp/a.png"}])
     policy_with = (plan_with, "MEDIA_POLICY", lambda ids, tools: f"candidates={list(ids)}")
     _, turn3 = _assemble(poke_supported=True, plan=plan_with, policy=policy_with, candidate_ids=(1,))
-    assert "本轮可选回应方式：text、silent、meme_only、text_meme、poke、poke_text、poke_meme。" in turn3
+    assert "本轮可用回应方式：纯文字、[SILENT]、[MEME:<id>]、[POKE]、[POKE]+[MEME:<id>]。" in turn3
 
-    # 4. 3-tuple visual_media policy WITHOUT candidates + poke_supported=True -> no poke_meme
+    # 4. 3-tuple visual_media policy WITHOUT candidates + poke_supported=True -> no [POKE]+[MEME:<id>]
     plan_empty = SimpleNamespace(_reply_actions_v1=True, candidates=[])
     policy_empty = (plan_empty, "MEDIA_POLICY", lambda ids, tools: "no_candidates")
     _, turn4 = _assemble(poke_supported=True, plan=plan_empty, policy=policy_empty, candidate_ids=())
-    assert "本轮可选回应方式：text、silent、poke、poke_text。" in turn4
-    assert "poke_meme" not in turn4
+    assert "本轮可用回应方式：纯文字、[SILENT]、[POKE]。" in turn4
+    assert "[MEME:<id>]" not in turn4
 
     # 5. internal=True -> only text & silent
     _, turn5 = _assemble(poke_supported=True, internal=True, plan=plan_with, policy=policy_with, candidate_ids=(1,))
-    assert "本轮可选回应方式：text、silent。" in turn5
+    assert "本轮可用回应方式：纯文字、[SILENT]。" in turn5
 
 
 # ---------------------------------------------------------------------------
