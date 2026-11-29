@@ -1985,6 +1985,20 @@ class AstrBotAgentBridge:
                 poke_target_uid = prefix_parsed.poke_target_uid
                 if (
                     meme_plan is not None
+                    and prefix_parsed.meme_id is None
+                    and reply_mode in ("text", "poke_text")
+                    and completion
+                    and callable(getattr(meme_plan, "resolve", None))
+                ):
+                    try:
+                        sanitized_text, _ = meme_plan.resolve(completion)
+                    except ValueError:
+                        pass
+                    else:
+                        if isinstance(sanitized_text, str):
+                            completion = sanitized_text
+                if (
+                    meme_plan is not None
                     and prefix_parsed.meme_id is not None
                     and has_meme_candidates
                 ):

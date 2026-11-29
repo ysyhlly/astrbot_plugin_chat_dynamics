@@ -41,7 +41,7 @@ async def test_native_choice_without_visual_plugin(host_fixture, mode, text):
     assert out.narration == ("（安安暂时没有回应。）" if mode == "silent" else "")
     assert len(calls) == 1 and not event.sent and not ctx.saved
     assert "[回应方式协议]" in str(calls[0])
-    assert "仅在被明确 @ 触发强制回应时才会对外发出该旁白，其余场景完全静默" in str(calls[0])
+    assert "仅在被明确 @ 触发强制回应时，可在其后附一行全角括号第三人称状态旁白" in str(calls[0])
     partial.assert_not_awaited()
     assert not out.stream_prefix and out.completion_task is None
 
@@ -145,7 +145,7 @@ async def test_native_poke_is_capability_gated_without_sending(host_fixture, pri
     out = await bridge.generate(event, (event,), "prompt", await bridge.snapshot(event), "provider")
     assert out.reply_mode == out.requested_reply_mode == "poke"
     assert out.text == out.narration == "" and not out.chains
-    assert "text|poke|poke_text|silent" in str(calls[0])
+    assert "纯文字、[POKE]、[SILENT]" in str(calls[0])
     event.bot.call_action.assert_not_called()
     assert not event.sent and not ctx.saved
 

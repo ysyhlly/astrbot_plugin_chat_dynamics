@@ -323,8 +323,8 @@ async def test_live_gpt_visual_policy_tuple_and_tool_ordering_and_scope_guard(ho
     assert "本轮有 3 张" not in sys0 and "本轮没有可用现成表情候选" not in sys0
     # Dynamic candidate state & per-turn allowed modes live strictly in temp user parts!
     usr0, usr1 = _extract_user_text(calls[0]), _extract_user_text(calls[1])
-    assert "本轮没有可用现成表情候选" in usr0 and "meme_only" not in usr0
-    assert "本轮有 3 张现成表情候选" in usr1 and "meme_only" in usr1
+    assert "本轮没有可用现成表情候选" in usr0 and "[MEME:<id>]" not in usr0
+    assert "本轮有 3 张现成表情候选" in usr1 and "[MEME:<id>]" in usr1
     # Deterministic alphabetical tool ordering!
     tool_names = [tool.name for tool in calls[0]["func_tool"].tools]
     assert tool_names == sorted(tool_names)
