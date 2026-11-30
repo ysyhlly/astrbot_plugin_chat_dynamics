@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.20.0 — 2026-12-01
+
+- **回复多样性控制器（4 模式）**：新增 `core/reply_diversity.py`（支持 `cache_strict`、`guarded_retry`、`history_decouple`、`multi_candidate`），在保持静态前缀缓存 100% 字节稳定前提下降低群聊同质化，并在私聊/任务/支持/内部回合自动避让；在 `_METRIC_NAMES` 注册多样性指标。
+- **轻量前缀标签协议**：统一采用纯文字默认 + `[SILENT]` / `[POKE]` / `[POKE:<uid>]` / `[MEME:<id>]` 前缀控制标签（完整兼容旧版 JSON 回退），纯文本路径同步通过 `JointMemePlan.resolve()` 剥离误回显的表情包元数据。
+- **Wave 1–3 全系列协同**：上线群间事件总线（Dynamics Event Bus）、慢回合输入中状态与合并追问回放、`/qunjian` 群间名片、`/dynamics why` 诊断与干跑沙盒、分群档案、共享配置与隐私注册表。
+- **拟人精简与 2GB 低内存优化**：推广 `humanlike-slim` 精简提示与信号交接、极速唤醒（wake-speed）、出站台账（outbound ledger）、记忆摘要降级联动与 `series_panels.py` 未实例化 Star 基类 stub 过滤修复。
+
 ## v1.19.0 — 2026-11-26
 
 - **正式版发布（GA）**：合并全部 `v1.19.0-rc.x` 系列安全加固、存储与性能调度优化及跨仓工程治理。
