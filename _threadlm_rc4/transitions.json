@@ -1,0 +1,123 @@
+{
+  "format": "threadlm-transition-1",
+  "pairs": 187,
+  "events": {
+    "apology": 5,
+    "ask_binary": 4,
+    "birthday": 8,
+    "brag": 18,
+    "comic": 14,
+    "fix": 13,
+    "greeter": 4,
+    "helper": 9,
+    "invite": 19,
+    "loss": 8,
+    "made": 5,
+    "offer": 16,
+    "reproach": 6,
+    "request": 11,
+    "setback": 14,
+    "share": 5,
+    "thanks": 6,
+    "win": 16,
+    "wish": 6
+  },
+  "responses": {
+    "accept": 13,
+    "ack": 12,
+    "birthday_wish": 5,
+    "cheer": 8,
+    "comfort": 16,
+    "congrats": 14,
+    "decline": 11,
+    "defense": 6,
+    "fixed": 7,
+    "forgive": 5,
+    "greet": 4,
+    "laugh": 11,
+    "praise": 22,
+    "sad": 9,
+    "tease": 9,
+    "thank": 12,
+    "weak": 17,
+    "welcome": 6
+  },
+  "weights": {
+    "forgive": {
+      "apology": 3.046577
+    },
+    "weak": {
+      "ask_binary": 2.559154,
+      "invite": 2.043982,
+      "offer": 2.115012,
+      "request": 2.555347
+    },
+    "birthday_wish": {
+      "birthday": 2.978628
+    },
+    "congrats": {
+      "birthday": 2.044789,
+      "brag": 1.782447,
+      "win": 3.111856
+    },
+    "laugh": {
+      "brag": 1.3837,
+      "comic": 3.424334
+    },
+    "praise": {
+      "brag": 2.472294,
+      "made": 2.738295,
+      "share": 2.738295,
+      "win": 2.527779
+    },
+    "tease": {
+      "brag": 3.06446,
+      "win": 1.474218
+    },
+    "comfort": {
+      "comic": 1.825122,
+      "loss": 2.689976,
+      "setback": 3.111856
+    },
+    "sad": {
+      "comic": 1.509041,
+      "loss": 2.154096,
+      "setback": 2.392295
+    },
+    "ack": {
+      "fix": 1.946823,
+      "helper": 2.054714,
+      "request": 2.928884
+    },
+    "fixed": {
+      "fix": 3.260933
+    },
+    "thank": {
+      "fix": 1.946823,
+      "helper": 2.995176,
+      "offer": 1.878765
+    },
+    "greet": {
+      "greeter": 2.770458
+    },
+    "accept": {
+      "invite": 3.068865,
+      "offer": 2.514188
+    },
+    "decline": {
+      "invite": 2.962559,
+      "offer": 2.280702
+    },
+    "defense": {
+      "reproach": 3.255623
+    },
+    "cheer": {
+      "setback": 1.53816,
+      "wish": 3.203417
+    },
+    "welcome": {
+      "thanks": 3.255623
+    }
+  },
+  "source_sha256": "540bc649c48a29b2f29ec5ac8620be8a089d3f9071a477792bbdcb3f4bc9e309"
+}

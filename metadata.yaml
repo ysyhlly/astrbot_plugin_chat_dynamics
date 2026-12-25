@@ -1,11 +1,11 @@
 name: astrbot_plugin_chat_dynamics
 display_name: 群间 · Chat Dynamics
-short_desc: 群间系列核心对话调度层：碎发聚合、话题路由、参与决策与拟人化节奏交付。
+short_desc: 群间 v2 核心对话调度层与 SDK 宿主：碎发聚合、对话图、参与决策、节奏交付与统一扩展枢纽。
 desc: |
-  群间（Chat Dynamics）是 AstrBot 群间系列的核心对话调度插件（Filter-First，不替代宿主人格、历史与工具）。
-  按完整 UMO 隔离会话，提供碎发防抖聚合、确定性对话图、可切换 Rerank/LLM 多人讨论归属、可切换 Jev/LLM 参与决策、锁外模型 I/O、主 Agent 并发预算调度与自然分段交付。
-  通过公开注册表与群间世界、记忆、学习、见闻、游戏、史记、视觉七大伴生插件无缝协同；默认不接管任何群。
-version: v1.20.0
+  群间（Chat Dynamics v2）是 AstrBot 群间系列的核心对话调度插件与 SDK v2 宿主（Filter-First，不替代宿主人格、历史与工具）。
+  按完整 UMO 隔离会话，提供碎发防抖聚合、确定性对话图、可切换 Rerank/LLM 多人讨论归属、可切换 Jev/LLM 参与决策（chat.decider 插槽）、
+  锁外模型 I/O 与并发预算调度、自然分段节奏交付（chat.pacer 插槽），以及面向伴生与第三方插件的统一 Web SPA 与能力注册中心。
+version: v2.5.2+local.20261226.1
 author: ysyhlly
 repo: https://github.com/ysyhlly/astrbot_plugin_chat_dynamics
 astrbot_version: ">=4.29.4,<5"
@@ -16,4 +16,5 @@ tags:
   - debounce
   - conversation-graph
   - pacing
-# source-commit: $Format:%H$
+  - sdk-v2
+logo: cover.png

@@ -1,0 +1,24 @@
+{
+  "format": "threadlm-dialogue-v1",
+  "thresholds": {
+    "balanced": {"recipient": 0.68, "reply": 0.70, "topic": 0.69},
+    "precision": {"recipient": 0.84, "reply": 0.87, "topic": 0.84},
+    "recall": {"recipient": 0.52, "reply": 0.55, "topic": 0.54}
+  },
+  "null": -0.84,
+  "response": "^(?:所[以有]|也就|就是|好像|可[是能]|但[是凡]|哈哈|反正|没[有法错事问]|不[是需要能会对行太止如用一定]|有[的吧啊]|确实|咋|哪|什么|啥|应该|甚至|直接|因为|怎么|要[不是]|还[是要能]|主要|对[的吧呀啊]|哦|啊|感觉|我[觉得没也以说]|我想说|那[就还也要你]|这[就也样个]|谁|难道|[一二三四五六七八九十0-9])|你|他[说的]|她[说的]|我就|[吧吗嘛呢呗啊呀哇捏诶欸?？]$",
+  "announcement": "^(?:我?(?:刚刚?|打算|准备|终于|突然|最近|今天|明天|今晚|下周|周末|又|发现|好像要)|我[家去想的]|我的|我这边|新买|话说|对了|各位|顺便|分享|求助|有人|大家|说个|插个|另一个|进来|通知)",
+  "timing": {"per_char": 0.053, "cap": 36, "scale": 1.1, "early": -5.0, "peak": 0.2, "decay": 1.4, "unknown_step": 0.135},
+  "pair": {
+    "incoming": 1.38, "previous": 0.7, "same_speaker_followup": 0.59,
+    "return": 0.45, "exchange": 0.25, "reciprocal": 0.14,
+    "third": -1.53, "already_responded": -1.25, "already_quoted": -1.55,
+    "duplicate_call": -0.8, "superseded": -0.56, "earlier": -0.10
+  },
+  "words": {"bigram": 1.22, "char": 1.05, "latin": 2.25, "alias": 0.62, "exact_repeat_scale": 0.6},
+  "speech": {"question": 0.31, "answer": 0.82, "substantive": 0.27, "second_person": 0.25, "conflict": -0.47, "invitation": 0.22},
+  "base": {"recipient": 0.25, "reply": 0.19, "distance": -0.072, "speaker_break": -0.10, "followed": -0.06},
+  "continuation": "刚才|刚刚|上回|上次|前面|之前|那[个件台张次条边批只辆部块场套本支款家道份些种段天]|你说的|我说的|提到的|说好|后来|然后|结果|最后|接着|还在|还会|还没|还有|还是|已经|又出|这次|这回|现在|之后|以后|完了|还[能要得有]不|咋样|怎么样|进展|解决|搞定|成功|恢复|到底|究竟|好没|完没|到了吗|了[吗嘛没]|没[呀啊呢]?[?？]?$",
+  "fresh": "^(?:今天|我今天|我刚|新买|我也买|我想买|准备买|话说|对了|求推荐|谁知道|请问|听说|有人|我家|分享|大家|问个|另外|最近|今晚|明天|周末)|招聘|招人|兼职|房价|哪个牌子|哪个型号|怎么选|推荐[一两几]",
+  "topic": {"referential": 1.28, "multiple": 0.52, "synonym": 0.85, "new_subject": -1.42, "generic": -0.7}
+}
