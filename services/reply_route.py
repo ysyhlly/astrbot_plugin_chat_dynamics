@@ -5,6 +5,7 @@ from contextvars import ContextVar
 
 from ..sdk import model_profiles as profiles
 from . import host_providers as hp
+from .creator import Creator
 from .host_knowledge import local_provider
 from .local_tasks import local_endpoint
 
@@ -94,13 +95,16 @@ async def dispatch(plugin, ctx, generate):
         route = ReplyRoute(plugin, ctx)
         token = _CURRENT.set(route)
         cfg = plugin.scheduler.config
-        return await generate(
+        creator = Creator.resolve(getattr(plugin, "raw_config", {}), ctx)
+        answer = await generate(
             plugin.context, plugin.handle.llm, ctx, configured_provider_id=route.pid,
+            creator=creator,
             timeout=float(plugin.scheduler.runtime_tuning.get("reply_timeout", 60.0)),
             history_messages=int(getattr(cfg, "reply_history_messages", 30)),
             quote_max_chars=int(getattr(cfg, "quote_max_chars", 800)),
             host_history_messages=int(getattr(cfg, "host_history_messages", 20)),
         )
+        return creator.redact(answer) if creator and answer else answer
     except StaleRoute:
         return ""
     finally:

@@ -53,6 +53,15 @@
     "default": [],
     "hint": "用于称呼识别的机器人昵称列表；真实 @ 与引用始终优先。"
   },
+  "creator_accounts": {
+    "description": "主人（制造者）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "每行填写「平台实例ID:QQ号|公开称呼」，例如 qq01:12345678|小雨。省略称呼时默认叫「主人」。同一实例的多个账号共用首个有效称呼。清空关闭。仅支持 QQ OneBot，不授予管理权限。"
+  },
   "presence_knob": {
     "description": "群聊分寸档位",
     "type": "string",

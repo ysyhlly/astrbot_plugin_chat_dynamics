@@ -5,7 +5,7 @@ desc: |
   群间（Chat Dynamics v2）是 AstrBot 群间系列的核心对话调度插件与 SDK v2 宿主（Filter-First，不替代宿主人格、历史与工具）。
   按完整 UMO 隔离会话，提供碎发防抖聚合、确定性对话图、可切换 Rerank/LLM 多人讨论归属、可切换 Jev/LLM 参与决策（chat.decider 插槽）、
   锁外模型 I/O 与并发预算调度、自然分段节奏交付（chat.pacer 插槽），以及面向伴生与第三方插件的统一 Web SPA 与能力注册中心。
-version: v2.5.2+local.20261226.1
+version: v2.5.2+local.20261226.4
 author: ysyhlly
 repo: https://github.com/ysyhlly/astrbot_plugin_chat_dynamics
 astrbot_version: ">=4.29.4,<5"

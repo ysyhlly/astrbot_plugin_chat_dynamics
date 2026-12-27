@@ -15,6 +15,7 @@ from .models import CoreConfig, ParticipationDecision
 from .sdk import ReplyContext, register_extension
 from .services import CoreDialogueScheduler, ingress, model_commands, reply_route, threadlm_route, turn_input
 from .services import host_adapter as ha
+from .services.autonomy_config import bind_autonomy_settings
 from .services.command_guard import stop_command_event
 from .services.commands import handle_dynamics_admin, handle_dynamics_stop, handle_qunjian_command, handle_qunjian_help
 from .services.console_ops import _sync_runtime_tuning, load_full_core_config
@@ -82,7 +83,9 @@ class ChatDynamicsPlugin(Star):
         ha.bind_host_jev_evaluator(self.context, self.scheduler.decider, lambda: self.scheduler.config, usage_recorder=self.token_store.record)
         self.scheduler.reload_closure = lambda: self.scheduler.decider.bind_closure_jev_evaluator(load_closure_jev_evaluator(base_dir, context))
         self.scheduler.autonomy_base = {k: v for k, v in self.raw_config.items() if k.startswith(("autonomy_", "media_")) or k == "core_local_text"}
-        _sync_runtime_tuning(self.scheduler, load_full_core_config(self.scheduler))
+        effective = load_full_core_config(self.scheduler)
+        bind_autonomy_settings(self.scheduler, config, effective)
+        _sync_runtime_tuning(self.scheduler, effective)
         astr_logger.info(f"Natural group dialogue active personas={len(self.scheduler.runtime_tuning.get('natural_dialogue_personas', []))}")
         self.web_host = CoreWebHost(handle=self.handle, scheduler=self.scheduler, store=self.store, context=context, token_store=self.token_store)
         self.scheduler.reload_closure()

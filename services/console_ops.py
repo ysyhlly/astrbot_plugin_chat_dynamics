@@ -14,6 +14,7 @@ from .. import scope
 from ..models import CoreConfig, GroupChatMode, PacedPlan, PacedSegment, RoomTelemetrics
 from ..sdk import ConfigSchemaManager, ReplyContext, ReplyDraft, ReplySentEvent
 from .admin_ops import compute_config_warnings, load_group_profiles, validate_outreach_attachments
+from .autonomy_config import autonomy_save
 from .decision_replay import run_turn_replay as run_turn_replay
 from .outreach_quota import OutreachReservation, hourly_quota_left
 from .platform_send import DeliveryUncertain
@@ -106,7 +107,7 @@ def commit_core_settings(
     tuning = scheduler.runtime_tuning.copy()
     slots = scheduler.hub.slots
     try:
-        with slots.selection_change() if selections else nullcontext(), scheduler.store.transaction() as db:
+        with autonomy_save(scheduler) as sync, slots.selection_change() if selections else nullcontext(), scheduler.store.transaction() as db:
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")
             current = load_full_core_config(scheduler)
@@ -118,6 +119,7 @@ def commit_core_settings(
             if patch is not None or reset_group is not None:
                 native = center.persisted(updated) if center else updated
                 diff = mgr.diff_from_base(native, _core_base_config(scheduler))
+                sync(native, diff)
                 scheduler.store.set_kv("full_config", {**diff, "_diff_version": 2})
             if profiles is not None:
                 scheduler.store.set_kv("group_profiles", profiles)

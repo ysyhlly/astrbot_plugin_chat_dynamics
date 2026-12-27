@@ -2,9 +2,60 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 from .. import defaults as d
+
+
+def _host_keys(scheduler: Any) -> set[str]:
+    # The model center has a separate provider overlay. Never copy it into AstrBot.
+    return {k for k in scheduler.autonomy_base if k.startswith("autonomy_") and k != "autonomy_provider_id"}
+
+
+@contextmanager
+def autonomy_save(scheduler: Any):
+    """Keep AstrBot's config object, its file and the SQLite diff consistent on commit failure."""
+    host = getattr(scheduler, "autonomy_host_config", None)
+    before = {}
+
+    def sync(values: dict, diff: dict) -> None:
+        if host is None:
+            return
+        patch = {}
+        for key in _host_keys(scheduler) & values.keys():
+            diff.pop(key, None)
+            if values[key] != scheduler.autonomy_base[key]:
+                if host[key] != scheduler.autonomy_base[key]:
+                    raise ValueError("AstrBot 自主设置已变更，请刷新后重试。")
+                patch[key] = values[key]
+        if patch:
+            before.update({key: host[key] for key in patch})
+            host.save_config(patch)
+            scheduler.autonomy_base.update(patch)
+
+    try:
+        yield sync
+    except Exception:
+        if before:
+            scheduler.autonomy_base.update(before)
+            host.update(before)
+            host.save_config()
+        raise
+
+
+def bind_autonomy_settings(scheduler: Any, host: Any, effective: dict) -> None:
+    """Migrate legacy overrides once. Standalone installations keep their SQLite settings."""
+    if not callable(getattr(host, "save_config", None)):
+        return
+    scheduler.autonomy_host_config = host
+    with autonomy_save(scheduler) as sync, scheduler.store.transaction() as db:
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        diff = scheduler.store.get_kv("full_config", {})
+        if isinstance(diff, dict) and (keys := _host_keys(scheduler) & diff.keys() & effective.keys()):
+            sync({key: effective[key] for key in keys}, diff)
+            scheduler.store.set_kv("full_config", diff)
 
 
 def autonomy_tuning_from_config(cfg: dict[str, Any]) -> dict[str, Any]:

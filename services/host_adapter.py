@@ -33,6 +33,7 @@ from . import (
 from . import group_interaction as gi
 from . import host_providers as hp
 from .command_guard import get_consumed_wake_prefix, is_symbolic_prefix
+from .creator import Creator
 from .decider import private_topic_closed
 from .graph_identity import ALL
 from .group_privacy import disclosure_reply
@@ -341,6 +342,7 @@ def build_reply_inputs(
 
 async def generate_host_reply(
     context: Any, llm: Any, ctx: ReplyContext, *, configured_provider_id: str = "", timeout: float = 60.0,
+    creator: Creator | None = None,
     history_messages: int = DEFAULT_REPLY_HISTORY_MESSAGES,
     quote_max_chars: int = DEFAULT_QUOTE_MAX_CHARS,
     host_history_messages: int = DEFAULT_HOST_HISTORY_MESSAGES,
@@ -367,6 +369,8 @@ async def generate_host_reply(
         ctx, persona_prompt=persona_prompt,
         history_messages=history_messages, quote_max_chars=quote_max_chars,
     )
+    if creator:
+        system_prompt, user_prompt = creator.apply(system_prompt, user_prompt)
     pid = await resolve_chat_provider_id(context, ctx.umo, configured_provider_id)
     if profiles.supports(pid, "text") and ctx.group_id and not ctx.extra.get("is_private"):
         if (reply := disclosure_reply(ctx)) is not None:
