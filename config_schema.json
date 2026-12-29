@@ -463,11 +463,11 @@
           "type": "float",
           "default": 10,
           "label": "快速碎发合并上限 (秒)",
-          "hint": "限制一批连续消息的最大合并等待时间（默认 10 秒）；超时即强制结算。",
+          "hint": "同一批消息从首条起最多等待此时长（默认 10 秒）。当基础或补充等待更长时，按此上限提前结算。",
           "tier": "advanced",
-          "min": 0,
+          "min": 0.05,
           "max": 120,
-          "step": 0.5
+          "step": 0.05
         },
         {
           "key": "semantic_completion_enabled",
@@ -1091,9 +1091,8 @@
           "type": "bool",
           "default": true,
           "label": "节奏对齐",
-          "hint": "跟群节奏调延迟与片段长度；不单独授权更多主动。",
-          "tier": "advanced",
-          "planned": true
+          "hint": "内置节奏器根据群聊热度、熟悉度和角色状态缩短部分回复的首句或段间停顿。关闭后使用基础打字节奏。",
+          "tier": "advanced"
         },
         {
           "key": "strip_markdown_in_banter",
@@ -1635,20 +1634,20 @@
           "type": "string",
           "default": "",
           "label": "系列共享视觉多模态模型（可选）",
-          "hint": "支持已验证的本机视觉服务。夏目安安也可选择已配置的 GPT-6.3 Astra 并单独开启下方授权。识图失败时不向其他模型转发图片。",
+          "hint": "选择此 AstrBot 实例中已验证的本机视觉服务，或支持图片的 GPT-6.3 Astra Responses 提供商。使用 Astra 需单独开启下方授权。",
           "tier": "advanced"
         },
         {
           "key": "astra_vision_scope",
           "type": "string",
           "default": "off",
-          "label": "安安 · Astra 识图范围",
-          "hint": "Astra 会通过当前网关把选中的图片发送给上游服务。只用于回复，保留严格隐私和拒绝识图限制。不会自动上传群内所有图片，也不用于表情收录。群视频另设开关。",
+          "label": "Astra 图像识别范围",
+          "hint": "选中的图片会发送到所选提供商在 AstrBot 中配置的服务地址，仅用于本轮回复。严格隐私和拒绝识图设置优先。群视频另设开关。",
           "options": ["off", "groups", "groups_private"],
           "labels": {
             "off": "关闭 Astra 识图",
-            "groups": "仅群聊中发给安安的图片",
-            "groups_private": "群聊和私聊中发给安安的图片"
+            "groups": "仅群聊中发给机器人的图片",
+            "groups_private": "群聊和私聊中发给机器人的图片"
           },
           "tier": "advanced"
         },
@@ -1657,7 +1656,7 @@
           "type": "string",
           "default": "off",
           "label": "跨媒体资料",
-          "hint": "关闭时沿用原有文字和图片流程。本地处理受信附件、视频、转发和卡片。宿主模式还会使用当前会话的语音转写服务，可能向外部服务发送音频。需已允许媒体理解并关闭严格保护。",
+          "hint": "宿主模式可按 QQ 合并转发 ID 读取正文，调用会话的语音转写服务，并将解析后的资料交给所选 Astra 回复模型。使用前请开启「允许理解接话」并关闭「媒体隐私严格档」。仅本地处理时使用已有媒体内容和本地模型。",
           "tier": "advanced",
           "options": [
             "off",
@@ -1667,7 +1666,7 @@
           "labels": {
             "off": "关闭",
             "local": "仅本地处理",
-            "host": "允许宿主语音转写"
+            "host": "宿主处理（转发、转写与远端回复）"
           }
         },
         {
@@ -1682,7 +1681,7 @@
           "key": "astra_group_video",
           "type": "string",
           "default": "off",
-          "label": "安安 · Astra 群视频",
+          "label": "Astra 群视频",
           "hint": "仅在群里回应时读取本轮直接发送或引用的 QQ 视频。每次一段，最长 2 分钟、最大 32 MiB。本机抽帧，按选择把采样画面和可选音轨发给 Astra。关闭时不向 Astra 发送视频资料。",
           "options": ["off", "frames", "av"],
           "labels": {"off": "关闭", "frames": "只看画面", "av": "看画面并听声音"},

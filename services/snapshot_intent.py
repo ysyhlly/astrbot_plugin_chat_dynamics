@@ -71,7 +71,7 @@ def prepare(ctx, dag, batch, msg_id: str, bot_id: str) -> None:
         or not ctx.group_id
         or not ctx.sender_id
         or not bot_id
-        or ctx.umo != f"夏目安安:GroupMessage:{ctx.group_id}"
+        or not astra_vision.matches_session(ctx.umo, ctx.group_id, ctx.sender_id, x.get("event"))
         or ctx.umo != dag.umo
         or not directed(ctx)
         or not x.get("_vision_direct")

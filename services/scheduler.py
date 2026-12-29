@@ -27,7 +27,7 @@ from .debounce import DebounceBuffer
 from .debounce_state import member_metadata
 from .decider import BuiltinParticipationDecider, private_boundary_decision
 from .graph import ConversationDAG, ConversationRouter
-from .pacer import BuiltinPacer
+from .pacer import BuiltinPacer, ReplyRhythm, reply_rhythm
 from .room_rhythm import BatchPlan, RoomBudgetTracker, amend_plan, plan_batch_turns
 from .scheduler_ingress import ingest_message
 from .social_voice import SocialVoice
@@ -62,6 +62,7 @@ class UMOSession:
     reply_count: int = 0
     previous_state: str = "observing"
     last_decision: ParticipationDecision | None = None
+    recent_forwards: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.dag = ConversationDAG(self.umo)
@@ -143,7 +144,7 @@ class CoreDialogueScheduler:
         tuned_ext = self.runtime_tuning.get("debounce_extended_cooldown")
         base_ext = float(tuned_ext) if isinstance(tuned_ext, (int, float)) else config.extended_debounce_seconds
         ext = max(config.debounce_seconds + 1.5, base_ext) if base_ext <= config.debounce_seconds else base_ext
-        self.debounce.configure(base_cooldown=config.debounce_seconds, extended_cooldown=ext, max_cap=max(self.debounce.max_cap, ext))
+        self.debounce.configure(base_cooldown=config.debounce_seconds, extended_cooldown=ext)
         ts.configure_budget_safe(
             self.budget, capacity=config.max_concurrent_agents,
             bg_idle_grace_seconds=float(self.runtime_tuning.get("bg_idle_grace_seconds", d.DEFAULT_BG_IDLE_GRACE_SECONDS)),
@@ -174,7 +175,7 @@ class CoreDialogueScheduler:
     async def ingest_message(
         self, *, umo: str, group_id: str, user_id: str, sender_name: str, text: str,
         msg_id: str = "", reply_to_id: str = "", mentioned_users: list[str] | None = None,
-        persona_id: str = "", persona_prompt: str = "", bot_id: str = "bot", is_private: bool = False, event: Any = None,
+        persona_id: str | None = None, persona_prompt: str | None = None, bot_id: str = "bot", is_private: bool = False, event: Any = None,
         timestamp: float | None = None, immediate: bool = False, dispatch_async: bool = False,
         metadata: dict[str, Any] | None = None,
         observe_only: bool = False, session_generation: int | None = None,
@@ -193,32 +194,9 @@ class CoreDialogueScheduler:
         if (sess is None or turn.metadata.get("stop_requested") or not turn.consolidated_text.strip()
                 or not current_turn(self, sess, turn)):
             return
-        pending_sent: list[ReplySentEvent] = []
-        dispatch_async = False
-        async with sess.turn_lock:
-            if not current_turn(self, sess, turn):
-                return
-            if not self.config.is_scope_enabled(sess.group_id, is_private=sess.is_private, umo=turn.umo):
-                return
-            dispatch_async = sess.last_dispatch_async
-            await self.debounce.set_umo_busy(turn.umo, True)
-            try:
-                await self._process_flushed_turn(sess, turn, pending_sent)
-            finally:
-                self.debounce.finish_judging(turn)
-                if same_session(self, sess, turn):
-                    await self.debounce.set_umo_busy(turn.umo, False)
-        for ev in pending_sent:
-            if not same_session(self, sess, turn):
-                break
-            self.social_voice.record(ev)
-            if dispatch_async:
-                stamp = turn.metadata.get("_session_stamp") or SessionStamp.capture(self, sess)
-                self._spawn_bg_task(emit_if_current(self, stamp, "after_reply_sent", ev), name=f"after-sent:{turn.umo}")
-            else:
-                await self.hub.bus.emit("after_reply_sent", ev)
-
-    async def _process_flushed_turn(self, sess: UMOSession, turn: m.DebounceResult, pending_sent: list[ReplySentEvent]) -> None:
+        dispatch_async = sess.last_dispatch_async
+        if not self.config.is_scope_enabled(sess.group_id, is_private=sess.is_private, umo=turn.umo):
+            return
         now = time.time()
         async with sess.lock:
             if not current_turn(self, sess, turn):
@@ -253,8 +231,30 @@ class CoreDialogueScheduler:
                     items=list(plan.target_items), metadata=member_metadata(turn, uid),
                 )
             sub_turn.metadata["_quote_anchor"] = anchors.get(plan.primary_item.msg_id)
-            await self._process_planned_turn(sess, sub_turn, plan, parent=turn, now=time.time(), pending_sent=pending_sent)
-            self.debounce.queue.finish_members(turn, speakers)
+            pending_sent: list[ReplySentEvent] = []
+            async with sess.turn_lock:
+                if not current_turn(self, sess, sub_turn):
+                    self.debounce.queue.finish_members(turn, speakers)
+                    continue
+                if not self.config.is_scope_enabled(sess.group_id, is_private=sess.is_private, umo=turn.umo):
+                    break
+                await self.debounce.set_umo_busy(turn.umo, True)
+                try:
+                    await self._process_planned_turn(sess, sub_turn, plan, parent=turn, now=time.time(), pending_sent=pending_sent)
+                finally:
+                    self.debounce.finish_judging(sub_turn)
+                    self.debounce.queue.finish_members(turn, speakers)
+                    if same_session(self, sess, turn):
+                        await self.debounce.set_umo_busy(turn.umo, False)
+            for ev in pending_sent:
+                if not same_session(self, sess, turn):
+                    return
+                self.social_voice.record(ev)
+                if dispatch_async and len(plans) == 1:
+                    stamp = turn.metadata.get("_session_stamp") or SessionStamp.capture(self, sess)
+                    self._spawn_bg_task(emit_if_current(self, stamp, "after_reply_sent", ev), name=f"after-sent:{turn.umo}")
+                else:
+                    await self.hub.bus.emit("after_reply_sent", ev)
 
     async def _process_planned_turn(
         self, sess: UMOSession, turn: m.DebounceResult, plan: BatchPlan, *, parent: m.DebounceResult,
@@ -271,8 +271,12 @@ class CoreDialogueScheduler:
                 turn.metadata["end_time"] = changes[-1].timestamp
                 turn.metadata["duration"] = max(0.0, turn.end_time - turn.start_time)
                 self.room_budget.record_human_turn(turn.umo, now=now, count=len(changes))
+            plan.consolidated_text = self.debounce.bound_text(plan.consolidated_text)
             trace = lt.init_turn_trace(turn.umo, ingest_ms=self._last_ingest_ms.get(turn.umo, 0.0), turn_metadata=turn.metadata, items=plan.target_items or turn.items)
-            node, target_uid, target_text, reply_meta = ts.resolve_batch_dag_node(sess.dag, plan, turn, bot_id=sess.bot_id, now=now)
+            node, target_uid, target_text, reply_meta = ts.resolve_batch_dag_node(sess.dag, plan, turn, bot_id=sess.bot_id, now=now,
+                                                                                max_chars=self.debounce.max_turn_chars)
+            if plan.multi_speaker_ambient:
+                reply_meta["speaker_ids"] = sorted(turn.speaker_ids)
             vibe_mode = self.vibe.get_mode(sess.umo, now=now)
             telemetrics = self.vibe.get_telemetrics(sess.umo, now=now)
             recipient_route.mark_fragments(sess.dag, node, plan, target_uid)
@@ -295,6 +299,8 @@ class CoreDialogueScheduler:
         trigger_event = plan.primary_item.event or next((it.event for it in reversed(plan.target_items) if it.event is not None), turn.last_event)
         boundary = private_boundary_decision(plan.target_items[-1].text, msg_id) if is_private and plan.target_items else None
         prefetch_job: pf.PrefetchJob | None = None
+        pending_snapshot = 0
+        outcome = "unknown"
         try:
             if can_barge_in:
                 own_items = [it for it in plan.target_items if not it.user_id or it.user_id == target_uid] or plan.target_items
@@ -383,7 +389,9 @@ class CoreDialogueScheduler:
             if allow_state and decision.action == "close" and not sess.dag.threads.acknowledged_trial(node, routing):
                 sess.dag.threads.close(routing.topic_id, node.timestamp)
                 routing.trace["state"] = sess.dag.threads.state_for(routing.topic_id, node.timestamp)
-            snapshot_id = dr.capture_decision_snapshot(self, dec_input, decision)
+            snapshot_id = dr.capture_decision_snapshot(self, dec_input, decision, shadow=eff_shadow)
+            if group_id and not is_private and decision.should_reply and not eff_shadow:
+                pending_snapshot = snapshot_id
             async with sess.lock:
                 if delivery.cancel_ev.is_set() or not current_turn(self, sess, turn):
                     return
@@ -393,6 +401,8 @@ class CoreDialogueScheduler:
             if not decision.should_reply or eff_shadow or gate_blocked or self._reply_generator is None:
                 return
             delivery.decided_to_reply = True
+            if self.runtime_tuning.get("pace_align_enabled", True):
+                delivery.rhythm = reply_rhythm(dec_input, decision, multi=plan.multi_speaker_ambient)
             # Only an internally derived flag crosses to the delivery gate. Never copy a draft or a member's quote.
             reply_meta = {**reply_meta, "_agency_match": bool(dec_input.context_blocks.get("agency"))}
             delivered = await self._generate_and_deliver(
@@ -406,11 +416,40 @@ class CoreDialogueScheduler:
                 pkey = (turn.umo, target_uid)
                 used, _ = self._peer_bot_rounds.get(pkey, (0, 0.0))
                 self._peer_bot_rounds[pkey] = (used + 1, time.time())
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception:
+            outcome = "failed"
+            raise
         finally:
+            if pending_snapshot:
+                self._settle_snapshot(pending_snapshot, delivery, outcome)
             if prefetch_job is not None and not prefetch_job.consumed:
                 await prefetch_job.cancel()
             self.debounce.finish_judging(turn)
             dc.unregister_active_delivery(self, delivery, dkeys)
+
+    def _settle_snapshot(self, snapshot_id: int, delivery: dc.ActiveDelivery, outcome: str) -> None:
+        # A confirmed first bubble counts even if the remaining segments are interrupted.
+        patch = {}
+        if delivery.sent_any and self._segment_sender is not None:
+            outcome = "sent"
+        elif delivery.cancel_ev.is_set():
+            outcome = "cancelled"
+        elif delivery.silence_reason and outcome == "unknown":
+            outcome = "silent"
+            patch.update(should_reply=False, reason=delivery.silence_reason)
+        patch["delivery_status"] = outcome
+        try:
+            # Generation failures and reply gates write their own terminal decision. Never replace it.
+            self.store.execute(
+                "UPDATE decision_snapshots SET decision_json=json_patch(decision_json, ?) "
+                "WHERE decision_id=? AND json_extract(decision_json,'$.delivery_status')='pending'",
+                (self.store.dumps_json(patch), snapshot_id),
+            )
+        except Exception as exc:
+            logger.warning("Could not settle participation snapshot %s (%s)", snapshot_id, type(exc).__name__)
 
     def resolve_reply_provider_id(self, *, is_private: bool = False) -> str:
         """Resolve effective reply provider ID (honoring `private_reply_provider_id` in private chats)."""
@@ -438,8 +477,12 @@ class CoreDialogueScheduler:
             return boundary
         return await self._invoke_slot("chat.decider", lambda h: h(dec_input), lambda r: m.coerce_decision(r, msg_id), lambda: self.decider(dec_input))
 
-    async def _invoke_pacer(self, *, text: str, mode: GroupChatMode, **kwargs: Any) -> m.PacedPlan:
-        return await self._invoke_slot("chat.pacer", lambda h: h(text=text, mode=mode, **kwargs), lambda r: m.coerce_plan(r, mode), lambda: self.pacer(text=text, mode=mode, **kwargs))
+    async def _invoke_pacer(self, *, text: str, mode: GroupChatMode, rhythm: ReplyRhythm | None = None,
+                            **kwargs: Any) -> m.PacedPlan:
+        return await self._invoke_slot(
+            "chat.pacer", lambda h: h(text=text, mode=mode, **kwargs), lambda r: m.coerce_plan(r, mode),
+            lambda: self.pacer(text=text, mode=mode, rhythm=rhythm, **kwargs),
+        )
 
     def cancel_user_delivery(self, umo: str, user_id: str = "") -> bool:
         """Signal in-flight reply generations/pacings for `(umo, user_id)` or whole room (`""` / `__room__`) to stop."""

@@ -5,8 +5,8 @@ import re
 from urllib.parse import urlsplit
 
 from ..sdk import model_profiles as profiles
+from . import astra_vision, onboarding
 from . import host_providers as hp
-from . import onboarding
 from .host_knowledge import local_provider
 from .local_tasks import local_endpoint
 from .vision_route import image_support
@@ -75,6 +75,13 @@ def _inspect(pool, entry, provider):
         item.update(registered=True, text=text, structured=_known_local(provider, pid, "structured"),
                     vision=vision)
     else:
+        if astra_vision.is_astra(pid, provider):
+            try:
+                astra_vision.validate(provider, pid)
+            except ValueError:
+                item["astra_vision"] = False
+            else:
+                item["astra_vision"] = True
         for flag in ("supports_json_schema", "supports_structured_output"):
             if type(cfg.get(flag)) is bool:
                 item["structured"] = cfg[flag]

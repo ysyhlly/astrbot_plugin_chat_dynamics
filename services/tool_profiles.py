@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Any, Literal
 
+from ..sdk import get_hub
+from ..sdk.games import DEFAULT_CATALOG, GameCatalog
+from ..sdk.games import key as game_key
 from ..sdk.project_progress import progress_question
 from .tool_discovery import possible_request
-from .tool_requests import local_only, request_clauses, request_groups
+from .tool_requests import local_only, request_clauses, request_groups, search_blocked
 from .turn_input import named_person_question
 
 ToolProfile = Literal["lean", "wiki", "full"]
@@ -56,7 +60,30 @@ _PERSONAL_WORLD = re.compile(
 
 _GAME_ALIAS_RE = re.compile(rf"(?:{_GAME_ALIAS_SRC})", re.IGNORECASE)
 _WIKI_WORD_RE = re.compile(rf"(?:{_WIKI_WORD_SRC})", re.IGNORECASE)
-_GAME_WIKI_INTENT_RE = re.compile(rf"(?:{_GAME_ALIAS_SRC}|{_WIKI_WORD_SRC}|{_GAME_TERM_SRC})", re.IGNORECASE)
+_GAME_VOCABULARY_RE = re.compile(rf"(?:{_WIKI_WORD_SRC}|{_GAME_TERM_SRC})", re.IGNORECASE)
+
+
+@lru_cache(maxsize=1)
+def _custom_alias_pattern(catalog: GameCatalog) -> re.Pattern[str] | None:
+    """The Wiki publishes a new catalog on every change, including removal."""
+    fragments = []
+    for alias in catalog.by_name.keys() - DEFAULT_CATALOG.by_name.keys():
+        # Short and numeric aliases are too ambiguous in free text. /wiki still accepts them.
+        if len(alias) < 2 or not any(char.isalpha() for char in alias):
+            continue
+        fragment = re.escape(alias)
+        if alias.isascii():
+            fragment = rf"(?<![a-z0-9]){fragment}(?![a-z0-9])"
+        fragments.append(fragment)
+    return re.compile("|".join(fragments)) if fragments else None
+
+
+def _has_game_alias(text: str) -> bool:
+    if _GAME_ALIAS_RE.search(text):
+        return True
+    pattern = _custom_alias_pattern(get_hub().game_catalog)
+    return bool(pattern and not _NON_GAME_TOPIC.search(text) and pattern.search(game_key(text)))
+
 
 # Legacy broad signals affect context depth only. They never grant capabilities.
 _OTHER_TOOL_INTENT_RE = re.compile(
@@ -106,7 +133,7 @@ def has_tool_intent(trigger_text: str, reply_text: str = "") -> bool:
     if re.fullmatch(r"(?:哈+|呵+|笑死了?|收到|嗯+|好[的吧啊]?|[!！。 ])+", trigger_text.strip()):
         return False
     # Generic game vocabulary deliberately stays out: it must not force the full context tier.
-    return bool(_OTHER_TOOL_INTENT_RE.search(combined) or _GAME_ALIAS_RE.search(_PERSONAL_WORLD.sub("", combined))
+    return bool(_OTHER_TOOL_INTENT_RE.search(combined) or _has_game_alias(_PERSONAL_WORLD.sub("", combined))
                 or _WIKI_WORD_RE.search(combined))
 
 
@@ -119,12 +146,12 @@ def has_wiki_intent(trigger_text: str, reply_text: str = "") -> bool:
         return False
     if re.fullmatch(r"(?:哈+|呵+|笑死了?|收到|嗯+|好[的吧啊]?|[!！。 ])+", trigger_text.strip()):
         return False
-    if _GAME_ALIAS_RE.search(trigger_text):
+    if _has_game_alias(trigger_text):
         return bool(_GAME_QUERY.search(trigger_text) or _WIKI_WORD_RE.search(trigger_text))
     if _NON_GAME_TOPIC.search(trigger_text):
         return False
-    return bool(_GAME_WIKI_INTENT_RE.search(trigger_text) or (
-        not _NON_GAME_TOPIC.search(reply_text or "") and _GAME_WIKI_INTENT_RE.search(reply_text or "")
+    return bool(_GAME_VOCABULARY_RE.search(trigger_text) or (
+        not _NON_GAME_TOPIC.search(reply_text) and (_GAME_VOCABULARY_RE.search(reply_text) or _has_game_alias(reply_text))
     ))
 
 
@@ -164,13 +191,15 @@ def requested_profiles(text: str, quote: str = "") -> dict[str, set[str]]:
     clauses = request_clauses(text)
     clean = _PERSONAL_WORLD.sub("", "，".join(clauses))
     wiki = bool(clean and (
-        (_GAME_ALIAS_RE.search(clean) and _GAME_QUERY.search(clean) and not _NON_GAME_TOPIC.search(clean))
+        (_has_game_alias(clean) and _GAME_QUERY.search(clean) and not _NON_GAME_TOPIC.search(clean))
         or (_WIKI_WORD_RE.search(clean) and not _NON_GAME_TOPIC.search(clean))
         or ((_GAME_FOLLOW_UP.search(clean) or "机制" in clean) and has_wiki_intent(clean, quote))
         or (re.search(r"[？?]", text) and not _NON_GAME_TOPIC.search(clean)
-            and (_GAME_ALIAS_RE.search(clean) or has_wiki_intent(clean)))
+            and (_has_game_alias(clean) or has_wiki_intent(clean)))
     ))
     groups = request_groups(clauses, wiki=wiki)
+    if "search" in groups and search_blocked(text, quote):
+        del groups["search"]
     if local_only(text, quote):
         return {key: values for key, values in groups.items() if key in {
             "knowledge", "daily_report", "recall", "store", "remind", "list_reminder", "cancel_reminder"

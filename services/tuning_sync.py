@@ -94,6 +94,7 @@ def default_runtime_tuning() -> dict[str, Any]:
         "speculative_prefetch_enabled": DEFAULT_SPECULATIVE_PREFETCH_ENABLED,
         "direct_complete_tail_seconds": DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS,
         "opening_floor_waive_on_slow_gen": DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN,
+        "pace_align_enabled": True,
     }
 
 
@@ -141,8 +142,7 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
     base_db = float(cfg.get("debounce_seconds", scheduler.config.debounce_seconds))
     raw_ext = float(cfg.get("debounce_extended_cooldown", DEFAULT_EXTENDED_COOLDOWN))
     ext_db = max(base_db + 1.5, raw_ext) if raw_ext <= base_db else raw_ext
-    raw_cap = float(cfg.get("debounce_max_cap", 10.0))
-    cap_db = max(ext_db, raw_cap if raw_cap >= ext_db else DEFAULT_DEBOUNCE_MAX_CAP)
+    cap_db = max(0.05, float(cfg.get("debounce_max_cap", DEFAULT_DEBOUNCE_MAX_CAP)))
     dir_complete_tail = float(cfg.get("direct_complete_tail_seconds", DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS))
     scheduler.debounce.configure(
         base_cooldown=base_db,
@@ -227,6 +227,7 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
             "debounce_extended_cooldown": ext_db,
             "direct_complete_tail_seconds": dir_complete_tail,
             "opening_floor_waive_on_slow_gen": waive_floor,
+            "pace_align_enabled": bool(cfg.get("pace_align_enabled", True)),
             "bg_idle_grace_seconds": bg_grace,
             "bg_preempt_local_same_origin": bg_preempt,
             "tiered_tool_routing_enabled": bool(cfg.get("tiered_tool_routing_enabled", DEFAULT_TIERED_TOOL_ROUTING_ENABLED)),

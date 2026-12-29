@@ -338,12 +338,7 @@ async def _post_http_systemone_provider(
     payload = {"model": model, "state": state, "questions": norm_qs}
 
     started = time.perf_counter()
-    sem = getattr(provider, "request_semaphore", None)
-    if sem is not None and hasattr(sem, "__aenter__"):
-        async with sem:
-            resp = await provider.client.post(provider.base_url, json=payload)
-    else:
-        resp = await provider.client.post(provider.base_url, json=payload)
+    resp = await provider.client.post(provider.base_url, json=payload)
 
     status = int(getattr(resp, "status_code", 0) or 0)
     if status != 200:
@@ -493,7 +488,10 @@ class HostJevEvaluator:
     def for_provider(self, pid: str, *, strict: bool) -> HostJevEvaluator:
         return HostJevEvaluator(self.context, lambda: pid, self.usage_recorder, strict)
 
-    async def __call__(self, state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    async def __call__(
+        self, state: dict[str, Any], questions: dict[str, dict[str, Any]], *,
+        invoke: Callable[[str, Callable[[], Awaitable[Any]], Any], Awaitable[Any]] | None = None,
+    ) -> dict[str, Any] | None:
         configured_pid = self.provider_id().strip()
         resolved_pid, provider = resolve_decision_provider(self.context, configured_pid)
         if self.strict and configured_pid and (
@@ -525,25 +523,43 @@ class HostJevEvaluator:
             return None
         if local_jev:
             safe_state = bge_state(safe_state)
-        started = time.perf_counter()
         sysone_eval = getattr(provider, "systemone_evaluate", None)
-        try:
+        http = not callable(sysone_eval) and _is_http_systemone_provider(provider)
+        if not (callable(sysone_eval) or http or callable(getattr(provider, "ask", None))):
+            return None
+        started = None
+
+        async def request() -> dict[str, Any] | None:
+            nonlocal started
+            started = time.perf_counter()
             if callable(sysone_eval):
                 raw = await sysone_eval(state=safe_state, questions=questions)
                 _record_decision_usage(usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=True)
                 if isinstance(raw, dict) and set(raw) == {"answers"} and isinstance(raw["answers"], dict):
                     return raw["answers"]
                 return raw if isinstance(raw, dict) else None
-            if _is_http_systemone_provider(provider):
+            if http:
                 return await _post_http_systemone_provider(
                     provider, safe_state, questions, provider_id=resolved_pid, usage_recorder=usage_recorder
                 )
-            if callable(getattr(provider, "ask", None)):
-                ans = await _ask_native_decision_provider(provider, safe_state, questions)
-                _record_decision_usage(usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=True)
-                return ans
-            return None
+            ans = await _ask_native_decision_provider(provider, safe_state, questions)
+            _record_decision_usage(usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=True)
+            return ans
+
+        sem = getattr(provider, "request_semaphore", None) if http else None
+        if not hasattr(sem, "__aenter__"):
+            sem = None
+        try:
+            if invoke is not None:
+                return await invoke(resolved_pid, request, sem)
+            if sem is not None:
+                async with sem:
+                    return await request()
+            return await request()
         except Exception as exc:
+            # An open circuit or a deadline while queued never reached the provider.
+            if started is None:
+                raise
             _record_decision_usage(
                 usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=False, error=f"{type(exc).__name__}: {exc}"
             )

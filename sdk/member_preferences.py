@@ -56,6 +56,9 @@ class MemberControls:
         store.execute("""CREATE TABLE IF NOT EXISTS member_controls (
             umo TEXT NOT NULL, member TEXT NOT NULL, choices TEXT NOT NULL, updated_at REAL NOT NULL,
             PRIMARY KEY (umo,member))""")
+        store.execute("""CREATE TABLE IF NOT EXISTS member_control_requests (
+            umo TEXT NOT NULL, member TEXT NOT NULL, message_id TEXT NOT NULL,
+            PRIMARY KEY (umo,member,message_id)) WITHOUT ROWID""")
         for row in store.fetchall("SELECT umo,member,choices FROM member_controls"):
             try:
                 data = json.loads(row["choices"])
@@ -91,19 +94,32 @@ class MemberControls:
 
     def update(self, umo: str, member: str, patch: dict[str, bool]) -> dict[str, bool]:
         with self._changes:
-            return self._update(str(umo or "").strip(), str(member or "").strip(), patch)
+            result = self._update(str(umo or "").strip(), str(member or "").strip(), patch)
+            assert result is not None
+            return result
 
-    def _update(self, umo: str, member: str, patch: dict[str, bool]) -> dict[str, bool]:
+    def apply_message(self, umo: str, member: str, message_id: str, patch: dict[str, bool]) -> bool:
+        """A reconnect may deliver an old opt-in after a newer opt-out."""
+        with self._changes:
+            return self._update(umo.strip(), member.strip(), message_id=message_id.strip(), patch=patch) is not None
+
+    def _update(self, umo: str, member: str, patch: dict[str, bool], message_id: str = "") -> dict[str, bool] | None:
         if not umo or not member or len(umo) > 1024 or len(member) > 256:
             raise ValueError("请在有明确身份和会话的消息中设置偏好。")
         if not patch or any(k not in _DEFAULTS or type(v) is not bool for k, v in patch.items()):
             raise ValueError("未知的偏好设置。")
         with self._lock:
-            effective = {**self.read(umo, member), **patch}
-            self.store.execute(
-                "INSERT OR REPLACE INTO member_controls(umo,member,choices,updated_at) VALUES(?,?,?,?)",
-                (umo, member, json.dumps(effective), time.time()),
-            )
+            with self.store.transaction() as conn:
+                if message_id and not conn.execute(
+                    "INSERT INTO member_control_requests VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                    (umo, member, message_id),
+                ).rowcount:
+                    return None
+                effective = {**self.read(umo, member), **patch}
+                conn.execute(
+                    "INSERT OR REPLACE INTO member_controls(umo,member,choices,updated_at) VALUES(?,?,?,?)",
+                    (umo, member, json.dumps(effective), time.time()),
+                )
             self._values.setdefault(umo, {})[member] = effective
         callback = _active(self.hub, "_chronicle_controls")
         if callback is not None:

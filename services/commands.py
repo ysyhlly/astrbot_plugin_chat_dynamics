@@ -8,6 +8,7 @@ from typing import Any
 
 from .. import scope
 from ..store import TokenUsageStore
+from . import external_memory
 from .admin_ops import build_health_snapshot, load_group_profiles, save_group_profile, toggle_group_scope
 from .debounce import ROOM_SLOT_KEY
 from .scheduler import CoreDialogueScheduler
@@ -236,6 +237,7 @@ async def handle_qunjian_command(
     token_store: TokenUsageStore,
     event: Any,
     subcommand: str = "",
+    *, plugin: Any = None,
 ) -> str:
     sub = str(subcommand or "").strip().lower()
     if sub in {"帮助", "help", "?", "？"}:
@@ -255,6 +257,8 @@ async def handle_qunjian_command(
             f"• 并发预算：活跃 {health['budget']['active']}/{health['budget']['capacity']} | 排队 {health['budget']['queued']} | 熔断 {len(health['open_slot_circuits'])}",
             f"• 今日 Token：{today['today_tokens']} tokens（{today['today_calls']} 次调用）",
         ]
+        if memory := await external_memory.status(plugin, event):
+            lines.append(f"• 外部记忆：{memory}")
         if warns:
             lines.append("• 配置提醒：" + "；".join(warns))
         return "\n".join(lines)

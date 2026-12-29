@@ -8,10 +8,20 @@ from typing import Any
 
 from ..sdk import get_hub
 from .host_knowledge import valid_origin
+from .host_search import recipient_matches
 from .image_context import INSPECT_IMAGES_TOOL_NAME
 from .tool_discovery import bind_discovered, directed, discover, possible_request, stopped
 from .tool_profiles import WIKI_TOOL_NAMES, has_image_inspect_intent, has_unattached_recent_images, requested_profiles
-from .tool_requests import IMAGE_PROFILES, REMINDER_CREATE, REMINDER_MANAGE, SEARCH, STEAM, local_only, request_clauses
+from .tool_requests import (
+    IMAGE_PROFILES,
+    REMINDER_CREATE,
+    REMINDER_MANAGE,
+    SEARCH,
+    STEAM,
+    local_only,
+    public_lookup,
+    request_clauses,
+)
 
 
 def _resolve_tool_set(context: Any, *, allow_names: set[str] | None = None, omit_image_inspector: bool = False,
@@ -120,7 +130,12 @@ def _subset(ctx, text_takes_priority):
     if ctx.extra.get("_tiered_tools") is False and not private_topic and text_takes_priority and ctx.extra.get("image_attachments"):
         return "full", set(STEAM | WIKI_TOOL_NAMES)
     text = ctx.trigger_text.strip()
-    groups = requested_profiles(text, str(ctx.extra.get("reply_text") or ""))
+    groups = requested_profiles(text, str(ctx.extra.get("reply_text") or ctx.extra.get("reply_to_text") or ""))
+    if "search" in groups and ctx.extra.get("is_private") and (
+        ctx.extra.get("reply_to_id") or ctx.extra.get("reply_text") or ctx.extra.get("reply_to_text")
+        or ctx.extra.get("reply_image_attachments") or not public_lookup(text, explicit=True)
+    ):
+        del groups["search"]
     # An interjection in someone else's conversation does not authorize an
     # action on their behalf, even when the batch contains just one speaker.
     if ctx.extra.get("_vision_ambient") or ctx.extra.get("allow_ambient_skip"):
@@ -232,7 +247,7 @@ def _select_timers(tools, ctx, names):
         return type(tools)(tools=selected)
 
 
-def missing_tools_note(ctx, tools, can_call: bool) -> str:
+def missing_tools_note(ctx, tools, can_call: bool, *, recalled: bool = False) -> str:
     """Do not describe an unavailable capability as a successful action."""
     if "[系统唤醒]" in (getattr(ctx, "trigger_text", "") or ""):
         return "\n备注只用来提醒本次已到期的事项，不能据此执行或重新安排任务。"
@@ -264,6 +279,8 @@ def missing_tools_note(ctx, tools, can_call: bool) -> str:
         "snapshot": "拍照",
         "sticker": "发送表情",
     }
+    if recalled:
+        del labels["recall"]
     primary = {"draw": {"visual_generate_image"}, "edit": {"visual_edit_image"}, "sticker": {"visual_send_sticker"}}
     missing = [label for key, label in labels.items() if key in groups and not (active & primary.get(key, groups[key]))]
     if not missing:
@@ -273,6 +290,40 @@ def missing_tools_note(ctx, tools, can_call: bool) -> str:
         + "、".join(missing)
         + "。请明确说明该项无法完成，不编造结果，不承诺已执行，也不用其他工具代替。"
     )
+
+
+def search_selected(ctx) -> bool:
+    """Check the final selection before attaching request-scoped host or native search."""
+    extra = ctx.extra
+    if extra.get("_tool_profile") != "search" or not directed(ctx) or not valid_origin(ctx):
+        return False
+    private = bool(extra.get("is_private"))
+    if not getattr(ctx, "sender_id", "") or any(extra.get(key) for key in (
+        "_core_local_text", "_models_local_text", "speculative_prefetch",
+        "_untrusted_media", "_group_video", "_outfit_request", "peek_mode", "no_learning", "at_all",
+        "shared_moment_evidence_ids", "_local_catchup",
+        "image_attachments", "reply_image_attachments", "image_blocked", "_vision_action", "_vision_bound",
+    )):
+        return False
+    route = extra.get("routing") or {}
+    if not recipient_matches(ctx):
+        return False
+    quote = str(extra.get("reply_text") or extra.get("reply_to_text") or "")
+    event = extra.get("event")
+    if (event is None or getattr(event, "event_kind", "message") != "message"
+            or getattr(event, "unified_msg_origin", "") != ctx.umo or not callable(getattr(event, "get_sender_id", None))):
+        return False
+    if not re.fullmatch(r"[^:*\s]+:(?:GroupMessage|FriendMessage|PrivateMessage):[^:*\s]+", ctx.umo):
+        return False
+    _, kind, peer = ctx.umo.split(":")
+    if private:
+        if ctx.group_id or kind == "GroupMessage" or peer != ctx.sender_id or quote or extra.get("reply_to_id"):
+            return False
+    elif (kind != "GroupMessage" or not ctx.group_id or peer not in (ctx.group_id, f"{ctx.sender_id}_{ctx.group_id}")
+          or not (extra.get("_vision_direct") or any(route.get(key) for key in (
+              "explicit_mention", "vocative_mention", "explicit_reply_to_bot", "bot_is_addressee", "ongoing_bot_thread")))):
+        return False
+    return public_lookup(ctx.trigger_text, explicit=private) and requested_profiles(ctx.trigger_text, quote).keys() == {"search"}
 
 
 def _reply_tools(context, ctx, text_takes_priority):
@@ -289,14 +340,29 @@ def _reply_tools(context, ctx, text_takes_priority):
             names.clear()
     elif names is not None and not ctx.extra.get("_outfit_request") and possible_request(text):
         ranked = discover(ctx) if ctx.extra.get("tool_profile", "full") == "full" else {}
-        names = (names - SEARCH) | ranked.keys()
-        profile = "extension" if not names - ranked.keys() else "mixed"
+        if not ranked:
+            # Scope and authorization failures must not redirect a private lookup to the web.
+            names = names - SEARCH
+            profile = "mixed" if names else "extension"
     omit = bool(text_takes_priority or ctx.extra.get("_omit_inspect") or profile == "wiki")
     if names is None and hasattr(context, "kb_manager"):
         groups = requested_profiles(text, ctx.extra.get("reply_text") or "")
         names = set().union(*groups.values())
-    tools = None if names == set() else _resolve_tool_set(context, allow_names=names, omit_image_inspector=omit, declared=ranked)
-    tools = bind_discovered(tools, ranked, ctx)
+    if ranked:
+        candidates = (names - SEARCH) | ranked.keys()
+        scoped = _resolve_tool_set(context, allow_names=candidates, omit_image_inspector=omit, declared=ranked)
+        tools = bind_discovered(scoped, ranked, ctx)
+        if any(tool.name in ranked for tool in getattr(tools, "tools", ())):
+            names = candidates
+            profile = "extension" if not names - ranked.keys() else "mixed"
+        else:
+            # A resource mismatch or failed write binding cannot switch to the web.
+            if any(spec.resource_key or spec.access == "write" for _, (_, spec), _ in ranked.values()):
+                names = names - SEARCH
+                profile = "mixed" if names else "extension"
+            tools = _resolve_tool_set(context, allow_names=names, omit_image_inspector=omit)
+    else:
+        tools = None if names == set() else _resolve_tool_set(context, allow_names=names, omit_image_inspector=omit)
     tools = _select_timers(tools, ctx, names)
     raw = getattr(tools, "tools", None)
     ctx.extra["_tool_profile"] = profile

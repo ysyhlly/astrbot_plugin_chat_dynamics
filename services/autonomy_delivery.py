@@ -10,10 +10,10 @@ from typing import Any
 from .. import defaults as d
 from ..sdk import estimate_tokens
 from ..sdk.expression import wrong_voice
-from . import autonomy_life, autonomy_receipts
+from . import autonomy_feedback, autonomy_life, autonomy_receipts
 from .autonomy_decision import build_speak_prompt, clean_draft, opening_terms
 from .autonomy_gate import candidate_groups, intent_allows_group, local_day
-from .autonomy_opening import REWRITABLE, SINGLE_MESSAGE, limited
+from .autonomy_opening import OPENING_SOURCES, REWRITABLE, SINGLE_MESSAGE, limited
 from .budget import BackgroundPreemptedError, BudgetBusyError
 from .growth_context import valid_offer
 
@@ -146,10 +146,15 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
     if post:
         previous.append(thought)
     previous.extend(line[4:] for line in lines if line.startswith("[我] "))
+    source = str(intent.get("source") or "")
+    strategy = autonomy_feedback.expression_strategy(service.store, pid, umo, source, now)
+    if strategy:
+        decision = {**decision, "expression_strategy": strategy}
+        report["decision_json"] = decision
     speaking = dict(
         state=ws.get("autonomy") or {}, clock=ws.get("clock") or {}, character=ws.get("character"),
         intent=intent, thought=thought, group_id=gid, recent_lines=lines,
-        idle_minutes=group.get("idle_minutes", 0), prior_openers=own,
+        idle_minutes=group.get("idle_minutes", 0), prior_openers=own, strategy=strategy,
     )
     reading = intent.get("source") == "reading" and not post
     for attempt in range(2):
@@ -271,7 +276,7 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         # Budget waits, pacing, moderation and new messages can all invalidate a draft.
         if not current() or elapsed_time() - now > d.DEFAULT_AUTONOMY_POSTSCRIPT_TTL_SECONDS:
             return False
-        if not reading and not await valid_source():
+        if not (reading or cue) and not await valid_source():
             return False
         current_ws = await service._get_world_state(pid)
         if not current_ws or str(current_ws.get("persona_id") or pid) != pid:
@@ -279,10 +284,13 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         if wrong_voice(text, current_ws.get("character")):
             return False
         clock.update(current_ws.get("clock") or {})
-        # The local World subscription check is last, after the asynchronous state refresh.
-        if reading and not await valid_source():
+        # Recheck subscriptions and memory visibility after the asynchronous World refresh.
+        if (reading or cue) and not await valid_source():
             return False
-        return can_send()
+        if not can_send():
+            return False
+        receipts[umo, pid] = pending
+        return True
 
     metadata = {"autonomy_intent_id": iid, "cycle_id": cycle_id, "autonomy": True}
     if single:
@@ -292,10 +300,44 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         metadata["postscript"] = True
     if cue:
         metadata["followup_cue_id"] = cue
+    pending: dict[tuple[str, str], float] = {}
+    receipts = getattr(service, "pending_stops", {})
+    recorded = False
+    actual = ""
+
+    async def persist_receipt(result):
+        nonlocal decision, recorded, actual
+        sent_at = float(result.get("sent_at") or now)
+        timezone = str(clock.get("timezone") or "Asia/Shanghai")
+        ids = list(result.get("platform_msg_ids") or [])[:12]
+        stale = result.get("stale_receipt")
+        actual = "" if stale else "\n".join(seg for seg in result.get("segments") or [] if seg) or text
+        decision = {**decision, "receipt_count": len(ids)}
+        detail = {"platform_msg_ids": ids, "day": local_day(timezone, sent_at), "timezone": timezone,
+                  "persona_id": pid, "bot_id": str(result.get("bot_id") or "")}
+        if stale:
+            decision = {"stale_receipt": True, "receipt_count": len(ids)}
+        elif source == "goal":
+            decision["work_sent"] = True
+            detail["work_revision"] = (intent.get("payload") or {}).get("work_revision")
+        elif source == "life_action":
+            decision.update(life_event=intent.get("source_ref"), life_operation=(intent.get("payload") or {}).get("operation"))
+            if decision["life_operation"] in autonomy_life.NAMES:
+                detail["life_operation"] = decision["life_operation"]
+        elif source in OPENING_SOURCES and ids and not post:
+            detail.update(opening_source=source, form=autonomy_feedback.opening_form(actual))
+        autonomy_receipts.record_delivery(service, cycle_id, umo, iid, sent_at,
+                                          detail=detail, decision=decision, draft_text=actual)
+        recorded = True
+        if stale:
+            service.repo.finish_outcome(cycle_id, "stale", now=sent_at)
+        elif pending:
+            await autonomy_feedback.consume_stop(service, cycle_id, pid, pending, ids, sent_at)
+
     try:
         result = await service.scheduler.send_proactive_outreach(
             umo=umo, text=text, group_id=gid, persona_id=pid,
-            reason=f"autonomy:{intent.get('kind') or 'musing'}", metadata=metadata, before_segment=before_segment,
+            reason=f"autonomy:{intent.get('kind') or 'musing'}", metadata=metadata, before_segment=before_segment, on_receipt=persist_receipt,
         )
     except BudgetBusyError as exc:
         if isinstance(exc, BackgroundPreemptedError):
@@ -308,36 +350,25 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         logger.warning("Autonomy delivery uncertain, cycle %s: %s", cycle_id, type(exc).__name__)
         await mutate("drop", reason="delivery_uncertain")
         return finish("delivery_uncertain")
+    finally:
+        if receipts.get((umo, pid)) is pending:
+            receipts.pop((umo, pid), None)
     if not isinstance(result, dict) or not result.get("sent"):
         why = str((result or {}).get("reason") or "unknown")[:60]
         if target is None:
             await mutate("drop", reason=why)
         else:
-            await mutate("release", failed=why not in {"delivery_interrupted", "cooldown_active", "shadow_mode"})
+            await mutate("release", failed=why not in {"delivery_interrupted", "cooldown_active", "shadow_mode", "account_unavailable"})
         return finish(prefix + "send_blocked:" + why, draft_text=text)
 
+    if not recorded:
+        await persist_receipt(result)
     sent_at = float(result.get("sent_at") or now)
-    timezone = str(clock.get("timezone") or "Asia/Shanghai")
-    day = local_day(timezone, sent_at)
-    ids = list(result.get("platform_msg_ids") or [])[:12]
-    if intent.get("source") == "goal":
-        decision = {**decision, "work_sent": True}
-    if intent.get("source") == "life_action":
-        decision = {**decision, "life_event": intent.get("source_ref"),
-                    "life_operation": (intent.get("payload") or {}).get("operation")}
-    actual = "\n".join(seg for seg in result.get("segments") or [] if seg) or text
-    decision = {**decision, "receipt_count": len(ids)}
-    detail = {"platform_msg_ids": ids, "day": day, "timezone": timezone, "persona_id": pid,
-              "bot_id": str(result.get("bot_id") or "")}
-    if decision.get("work_sent"):
-        detail["work_revision"] = (intent.get("payload") or {}).get("work_revision")
-    autonomy_receipts.record_delivery(
-        service, cycle_id, umo, iid, sent_at,
-        detail=detail, decision=decision, draft_text=actual,
-    )
     marked = await autonomy_receipts.mark_sent(service, pid, cycle_id, iid, umo, sent_at)
     if not marked:
         logger.warning("Autonomy sent but intent not settled: %s", cycle_id)
+    if result.get("stale_receipt"):
+        return finish("stale_receipt", action="speak", decision_json={**decision, "intent_settled": marked})
     await service._adjust_state(pid, {"social_drive": -6.0 if post else -10.0, "boredom": -3.0 if post else -6.0}, sent_at)
     return finish("postscript" if post else decision.get("reason") or "sent", action="speak", draft_text=actual,
                   decision_json={**decision, "intent_settled": marked})

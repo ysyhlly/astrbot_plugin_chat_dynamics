@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import astra_vision as av
+from . import host_providers as hp
 from . import media_decode as media
 from . import media_focus, qq_playback
 from . import media_parts as mp
@@ -66,12 +67,14 @@ class _Clip:
     multiple: bool
     focus: str = "video"
     image_refs: frozenset[str] | None = None
+    binding: av.Binding | None = None
 
 
 @dataclass(repr=False)
 class _Call:
     ctx: object
     provider: object
+    binding: av.Binding
     sample: decoder.Sample
     prompt: str
     system: str
@@ -79,7 +82,7 @@ class _Call:
 
 
 def enabled(tuning):
-    return (tuning.get("vision_provider") == av.PROVIDER and tuning.get("astra_vision_scope") in ("groups", "groups_private")
+    return (av.candidate(tuning)
             and tuning.get("astra_group_video") in ("frames", "av") and tuning.get("media_input_mode") == "host"
             and tuning.get("media_video_vision") is True)
 
@@ -93,12 +96,12 @@ def _denied(words):
     return bool(av.keep_local(words) or _REFUSE.search(_AUDIO_ONLY.sub("，", str(words or ""))))
 
 
-def attach(event, fields, scope, parts, tuning):
+def attach(event, fields, scope, parts, tuning, *, context):
     """Defer all network and decoding until after the reply decision. Never parse a URL out of chat text."""
     from . import media_intake as mi
 
     umo, group, user = scope
-    if (not enabled(tuning) or not group or not user or umo != f"夏目安安:GroupMessage:{group}"
+    if (not enabled(tuning) or not group or not av.matches_session(umo, group, user, event)
             or getattr(event, "get_platform_name", lambda: "")() not in ("aiocqhttp", "onebot")):
         return None
     mid = mi._mid(event)
@@ -131,6 +134,11 @@ def attach(event, fields, scope, parts, tuning):
                     images.add("quoted")
     if not candidates:
         return None
+    pid = tuning["vision_provider"]
+    try:
+        binding = av.binding(hp._find_provider_instance(context, pid), pid)
+    except ValueError:
+        return None
     text = " ".join(texts).strip()
     origins = {"current" if src == mid else "quoted" for src, _, _ in candidates}
     kind, origin = media_focus.video_target(text, images, origins)
@@ -149,7 +157,7 @@ def attach(event, fields, scope, parts, tuning):
         author = str(fields.get("reply_sender_id") or "")
     refs = media_focus.event_images(fields, parts) if focus == "current" else None
     video = _Clip(id(event), scope, mid, source, author, dict(part) if not denied and kind == "video" else {},
-                  muted, denied, len(candidates) != 1, focus, refs)
+                  muted, denied, len(candidates) != 1, focus, refs, binding)
     mi._put(event, _KEY, video)
     return text[:4096] or "[视频]"
 
@@ -355,15 +363,18 @@ def authorize(umo, provider, refs, prompt, system, tuning):
             or call.sample.frames != tuple(refs) or (prompt, system) != (call.prompt, call.system)
             or not _permitted(call.ctx, tuning) or (call.sample.audio and not _sound(call.ctx, tuning, provider))):
         raise ValueError("No active group video permission")
-    av.validate(provider)
+    if av.binding(provider, tuning["vision_provider"]) != call.binding:
+        raise ValueError("Video provider changed")
     return call.sample.audio
 
 
 async def _process(llm, ctx, provider, system, prompt, timeout):
     ctx.extra["_video_stage"] = "provider"
     tuning = ctx.extra["_vision_tuning"]
-    av.validate(provider)
+    binding = av.binding(provider, tuning["vision_provider"])
     event, clip = _source(ctx)
+    if binding != clip.binding:
+        raise ValueError("Video provider changed before fetch")
     ctx.extra["_video_stage"] = "fetch"
     data = await asyncio.wait_for(_read(event, clip, ctx=ctx), timeout=30)
     if not _permitted(ctx, tuning):
@@ -376,10 +387,10 @@ async def _process(llm, ctx, provider, system, prompt, timeout):
     prompt = re.sub(r"(?m)^\[Images\].*(?:\n|$)", "", prompt) + "\n" + info
     system += "\n" + _INSTRUCTIONS
     ctx.extra["_video_stage"] = "astra"
-    call = _Call(ctx, provider, sample, prompt, system)
+    call = _Call(ctx, provider, binding, sample, prompt, system)
     token = _CURRENT.set(call)
     try:
-        return await llm.chat(prompt, system=system, provider_id=av.PROVIDER, umo=ctx.umo,
+        return await llm.chat(prompt, system=system, provider_id=tuning["vision_provider"], umo=ctx.umo,
                               image_urls=list(sample.frames), timeout=min(75, max(5, timeout)),
                               call_type="video_reply", require_vision=True, vision_task="video_reply")
     finally:

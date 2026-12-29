@@ -10,6 +10,8 @@ import weakref
 from typing import Any
 from urllib.parse import urlparse
 
+from ..sdk import model_profiles as profiles
+
 logger = logging.getLogger("chat_dynamics.host")
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "host.docker.internal"})
@@ -91,13 +93,18 @@ def read_host_fallback_provider_ids(context: Any, umo: str = "") -> list[str]:
         if (cfg := getattr(context, attr, None)) is not None:
             sources.append(cfg)
     for cfg in sources:
+        configured = False
         for path in _FALLBACK_CONFIG_PATHS:
             raw = _mapping_get(cfg, path)
             if not isinstance(raw, (list, tuple)):
                 continue
+            configured = True
             ids = [str(item).strip() for item in raw if isinstance(item, str) and str(item).strip()]
             if ids:
                 return list(dict.fromkeys(ids))
+        if configured:
+            # An explicit empty list in this session overrides global fallbacks.
+            return []
     return []
 
 
@@ -109,6 +116,10 @@ async def resolve_chat_provider_chain(context: Any, umo: str, configured_provide
     resolved primary (possibly empty when nothing resolves).
     """
     primary = await resolve_chat_provider_id(context, umo, configured_provider_id)
+    return _chat_chain(context, umo, primary)
+
+
+def _chat_chain(context: Any, umo: str, primary: str) -> list[str]:
     chain = [primary] if primary else []
     getter = getattr(context, "get_provider_by_id", None)
     for fpid in read_host_fallback_provider_ids(context, umo):
@@ -116,12 +127,55 @@ async def resolve_chat_provider_chain(context: Any, umo: str, configured_provide
             continue
         if callable(getter):
             try:
-                if getter(fpid) is None:
+                provider = getter(fpid)
+                cfg = getattr(provider, "provider_config", None)
+                if provider is None or (isinstance(cfg, dict) and cfg.get("enable") is False):
                     continue
             except Exception:
                 continue
         chain.append(fpid)
     return chain
+
+
+def available_reply_fallback(context: Any, budget: Any, primary: str, umo: str) -> str:
+    """Only the effective host chain may supply a substitute for a blocked text reply."""
+    if not primary or profiles.profile(primary):
+        return ""
+    for candidate in _chat_chain(context, umo, primary)[1:]:
+        if budget.can_attempt(candidate):
+            return candidate
+        if not budget.may_skip_circuit(candidate):
+            break
+    return ""
+
+
+def text_reply_fallback(budget: Any, ctx: Any, primary: str) -> str:
+    """Check again after preparation since tools and media can change the route."""
+    choose = getattr(budget, "reply_fallback", None)
+    extra = ctx.extra
+    if (not callable(choose) or extra.get("_tool_profile", extra.get("tool_profile")) != "lean"
+            or (extra.get("_image_context") or {}).get("has_inspectable")):
+        return ""
+    if any(extra.get(k) for k in ("_core_local_text", "_models_local_text", "_vision_bound", "_group_video",
+                                  "_untrusted_media", "image_attachments", "reply_image_attachments", "_outfit_request")):
+        return ""
+    from .host_knowledge import restricted
+    return "" if restricted(ctx) else choose(primary, ctx.umo)
+
+
+def prepare_text_reply(llm: Any, ctx: Any, primary: str, options: dict[str, Any]) -> str:
+    if not options and (backup := text_reply_fallback(getattr(llm, "_budget", None), ctx, primary)):
+        options["_reply_primary"] = primary
+        return backup
+    return primary
+
+
+def record_reply_provider(ctx: Any, actual: str, trace: dict[str, Any]) -> None:
+    rollout = ctx.extra["_rl_rollout"]
+    if trace.get("sampling"):
+        rollout["sampling"] = trace["sampling"]
+    if actual != rollout["provider_id"]:
+        rollout.update(provider_id=actual, model_name="")
 
 
 def resolve_embedding_provider(context: Any, provider_id: str = "") -> Any:

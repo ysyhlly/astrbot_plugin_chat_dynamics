@@ -275,7 +275,11 @@ class EventBus:
             if hook_timings is not None:
                 hook_timings[plugin_id] = round(hook_timings.get(plugin_id, 0.0) + elapsed_ms, 2)
 
-        def _record_timeout(plugin_id: str, exc: Exception) -> None:
+        def _record_failure(plugin_id: str, exc: Exception, started: float) -> None:
+            logger.warning(
+                "Middleware '%s' from '%s' failed: %s elapsed_ms=%.1f timeout_ms=%.1f",
+                stage, plugin_id, type(exc).__name__, (time.perf_counter() - started) * 1000, limit * 1000,
+            )
             if timed_out_plugins is not None and isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                 if plugin_id not in timed_out_plugins:
                     timed_out_plugins.append(plugin_id)
@@ -287,8 +291,7 @@ class EventBus:
                     staged = _MiddlewareInput(value, hook.handler, concurrent=True)
                     return await staged.invoke(hook, limit), staged
                 except Exception as exc:
-                    _record_timeout(hook.plugin_id, exc)
-                    logger.warning("Middleware '%s' from '%s' failed: %s", stage, hook.plugin_id, exc)
+                    _record_failure(hook.plugin_id, exc, t0)
                     return None, None
                 finally:
                     _record_timing(hook.plugin_id, (time.perf_counter() - t0) * 1000.0)
@@ -312,8 +315,7 @@ class EventBus:
                 if updated is not None:
                     current = updated
             except Exception as exc:
-                _record_timeout(hook.plugin_id, exc)
-                logger.warning("Middleware '%s' from '%s' failed: %s", stage, hook.plugin_id, exc)
+                _record_failure(hook.plugin_id, exc, t0)
             finally:
                 _record_timing(hook.plugin_id, (time.perf_counter() - t0) * 1000.0)
         return current

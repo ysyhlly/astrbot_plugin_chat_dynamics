@@ -89,6 +89,9 @@ class AutonomyRepository:
                 "outcome": "legacy" if legacy else outcome, "signal": str(detail.get("signal") or ""),
                 "delay_seconds": detail.get("delay_seconds"), "receipts": len(detail.get("platform_msg_ids") or []),
             }
+            reaction = detail.get("reaction")
+            if not legacy and reaction in ("followup", "pushback", "cold", "insufficient"):
+                out["feedback"]["reaction"] = reaction
         return out
 
     def list_cycles(self, persona_id: str = "", *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
@@ -126,7 +129,21 @@ class AutonomyRepository:
         ts = time.time() if now is None else float(now)
         cutoff = ts - max(1, int(retention_days)) * 86400.0
         self.adopt_legacy_receipts(pruning_before=cutoff)
-        cur = self.store.execute("DELETE FROM autonomy_cycles WHERE created_at < ?", (cutoff,))
+        # Old life deliveries kept the operation only in the short-lived journal. Retain
+        # the bounded theme code, never the draft, for late stops and existing vetoes.
+        with self.store.transaction() as conn:
+            conn.execute(
+                "UPDATE autonomy_outcomes AS o SET detail_json=json_set(o.detail_json,"
+                "'$.life_operation',json_extract(c.decision_json,'$.life_operation'),'$.persona_id',c.persona_id) "
+                "FROM autonomy_cycles AS c WHERE c.cycle_id=o.cycle_id AND c.umo=o.umo AND c.mode='live' "
+                "AND c.action='speak' AND c.created_at<? AND (o.sent_at>=? OR (o.outcome='negative' AND o.outcome_at>=?)) "
+                "AND json_valid(c.decision_json) AND json_valid(o.detail_json) "
+                "AND json_type(o.detail_json,'$.life_operation') IS NULL "
+                "AND json_extract(c.decision_json,'$.life_operation') IN "
+                "('life_cook','life_enjoy','life_water','life_story','life_pause','life_indoors')",
+                (cutoff, ts - 30 * 86400, ts - 30 * 86400),
+            )
+            cur = conn.execute("DELETE FROM autonomy_cycles WHERE created_at < ?", (cutoff,))
         return int(cur.rowcount or 0)
 
     # ---- quota ----------------------------------------------------------
@@ -384,7 +401,8 @@ class AutonomyRepository:
     def record_refusal(self, row: dict[str, Any], *, now: float, day: str, limit: int,
                        evidence: dict[str, Any], work_persona: str = "") -> bool:
         """Record the refusal and its backoff once, even when World cannot yet acknowledge it."""
-        patch = {"day": day, "signal": evidence["signal"], "delay_seconds": evidence["delay_seconds"]}
+        patch = {"day": day, "signal": evidence["signal"], "delay_seconds": evidence["delay_seconds"],
+                 "reaction": "pushback"}
         if work_persona:
             patch.update(persona_id=work_persona, stop_settled=False, pending_feedback=None)
         with self.store.transaction() as conn:

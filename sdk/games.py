@@ -73,6 +73,10 @@ class GameCatalog:
         for base in BUILTINS:
             if game := identities.get(base.game_id):
                 self._add(game, base)
+        # Reserve proper titles before secondary aliases in older configurations.
+        for game in games:
+            if title := key(game.name):
+                self.by_name.setdefault(title, game)
         for game in games:
             self._add(game, game)
 

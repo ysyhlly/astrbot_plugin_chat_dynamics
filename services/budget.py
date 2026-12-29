@@ -20,12 +20,13 @@ from ..defaults import (
     DEFAULT_CIRCUIT_THRESHOLD,
 )
 from ..sdk.gateway import sanitize_error_text
+from .provider_failure import auth_failure
 
 logger = logging.getLogger("chat_dynamics.budget")
 T = TypeVar("T")
 
 _PRIORITY_PURPOSES = frozenset({"reply", "routing", "decision"})
-_LOCAL_ERROR_NAMES = frozenset({"ValueError", "KeyError", "TypeError", "AttributeError", "LookupError", "ExtensionDisposedError"})
+_LOCAL_ERROR_NAMES = frozenset({"ValueError", "KeyError", "TypeError", "AttributeError", "LookupError", "ExtensionDisposedError", "StaleRoute"})
 
 
 @dataclass(slots=True)
@@ -81,7 +82,12 @@ def _matches_local_origin(fg_group: str, slot: _BgTaskSlot) -> bool:
 
 
 class BudgetBusyError(RuntimeError):
-    """Raised when the concurrency admission queue is full or acquire times out."""
+    """A rejected admission, with a stable reason independent of the display message."""
+
+    def __init__(self, *args: object, reason: str = "budget_busy", retry_after: float = 0.0) -> None:
+        super().__init__(*args)
+        self.reason = reason
+        self.retry_after = retry_after
 
 
 class BackgroundPreemptedError(BudgetBusyError):
@@ -127,6 +133,8 @@ class AgentBudgetScheduler:
         # provider_id -> (consecutive_failures, open_until_mono, last_error)
         self._circuits: dict[str, tuple[int, float, str]] = {}
         self._probes: set[str] = set()
+        self._auth_rejections: set[str] = set()
+        self._reply_fallback: Callable[[str, str], str] | None = None
         self._stats = {
             "completed": 0, "rejected": 0, "circuit_skips": 0, "errors": 0, "preempted": 0,
             "bg_grace_turns": 0, "topic_rank_short_grace": 0,
@@ -309,17 +317,51 @@ class AgentBudgetScheduler:
         entry = self._circuits.get(provider_id)
         return bool(entry and entry[1] > time.monotonic())
 
+    def circuit_retry_after(self, provider_id: str) -> float:
+        """Read cooldown without reserving a probe or recording a rejection."""
+        pid = str(provider_id or "").strip()
+        entry = self._circuits.get(pid)
+        if not entry or entry[0] < self.circuit_threshold:
+            return 0.0
+        remaining = entry[1] - time.monotonic()
+        if remaining > 0:
+            return remaining
+        return 1.0 if pid in self._probes else 0.0
+
+    def bind_reply_fallback(self, resolve: Callable[[str, str], str]) -> None:
+        self._reply_fallback = resolve
+
+    def can_attempt(self, provider_id: str) -> bool:
+        """The owner of a half-open probe can finish the attempt it already reserved."""
+        if not self.circuit_retry_after(provider_id):
+            return True
+        call = _PROVIDER_CALL.get()
+        return bool(call and call.owner is self and not call.closed and call.provider_id == provider_id
+                    and call.probe is self._circuits[provider_id])
+
+    def may_skip_circuit(self, provider_id: str) -> bool:
+        """Authentication failure must never authorize moving a prompt to another service."""
+        return provider_id not in self._auth_rejections and not self.can_attempt(provider_id)
+
+    def reply_fallback(self, provider_id: str, umo: str) -> str:
+        if self._reply_fallback and self.may_skip_circuit(provider_id):
+            return self._reply_fallback(provider_id, umo)
+        return ""
+
     def _check_circuit(self, provider_id: str, *, owns_probe: bool = False) -> bool:
         """Check without reserving a half-open probe while still queued."""
         entry = self._circuits.get(provider_id)
         if not entry or entry[0] < self.circuit_threshold:
             return False
-        if entry[1] > time.monotonic():
+        remaining = entry[1] - time.monotonic()
+        if remaining > 0:
             self._stats["circuit_skips"] += 1
-            raise BudgetBusyError(f"Circuit open for provider '{provider_id}'.")
+            raise BudgetBusyError(f"Circuit open for provider '{provider_id}'.",
+                                  reason="circuit_open", retry_after=remaining)
         if provider_id in self._probes and not owns_probe:
             self._stats["circuit_skips"] += 1
-            raise BudgetBusyError(f"Half-open probe already running for '{provider_id}'.")
+            raise BudgetBusyError(f"Half-open probe already running for '{provider_id}'.",
+                                  reason="probe_busy", retry_after=1.0)
         return True
 
     def select_provider(self, provider_id: str, previous_error: BaseException | None = None) -> None:
@@ -372,6 +414,7 @@ class AgentBudgetScheduler:
 
     def _record_success(self, provider_id: str) -> None:
         if provider_id:
+            self._auth_rejections.discard(provider_id)
             self._circuits.pop(provider_id, None)
             self._probes.discard(provider_id)
 
@@ -380,6 +423,8 @@ class AgentBudgetScheduler:
             return
         if type(exc).__name__ in _LOCAL_ERROR_NAMES:
             return
+        if auth_failure(exc):
+            self._auth_rejections.add(provider_id)
         prev_count, _, _ = self._circuits.get(provider_id, (0, 0.0, ""))
         count = prev_count + 1
         open_until = 0.0
@@ -443,7 +488,7 @@ class AgentBudgetScheduler:
                             break
                 if len(self._waiters) >= self.max_queue:
                     self._stats["rejected"] += 1
-                    raise BudgetBusyError("Agent concurrency queue is full.")
+                    raise BudgetBusyError("Agent concurrency queue is full.", reason="queue_full")
                 if prio == 0 and self._active_bg > 0:
                     self._preempt_one_background(preferred_local_group=fg_local_group)
                 loop = asyncio.get_running_loop()
@@ -459,7 +504,7 @@ class AgentBudgetScheduler:
                     elif entry in self._waiters:
                         self._waiters.remove(entry)
                     self._stats["rejected"] += 1
-                    raise BudgetBusyError("Timed out waiting for agent concurrency budget.") from exc
+                    raise BudgetBusyError("Timed out waiting for agent concurrency budget.", reason="queue_timeout") from exc
                 except asyncio.CancelledError:
                     if fut.done() and not fut.cancelled() and fut.exception() is None:
                         acquired = True

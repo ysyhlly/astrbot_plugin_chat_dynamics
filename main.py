@@ -162,7 +162,8 @@ class ChatDynamicsPlugin(Star):
     @filter.command("群间")
     async def cmd_qunjian(self, event: AstrMessageEvent, subcommand: str = "") -> Any:
         """查看群间状态卡或管理员自检报告（/群间 [自检]）。"""
-        yield await self._reply_plain(event, await handle_qunjian_command(self.scheduler, self.token_store, event, subcommand))
+        reply = await handle_qunjian_command(self.scheduler, self.token_store, event, subcommand, plugin=self)
+        yield await self._reply_plain(event, reply)
         stop_command_event(event)
 
     @filter.command("群间模型")

@@ -130,6 +130,24 @@ class DebounceBuffer:
             return min(self.direct_tail_seconds, max(complete, _SHORT_QUESTION_SECONDS))
         return self.direct_tail_seconds
 
+    @staticmethod
+    def addressed_clause(text: str, bot_call: str, mentioned: bool) -> str:
+        if bot_call and text.casefold().startswith(bot_call.casefold()):
+            text = text[len(bot_call):].lstrip(_NAME_SEPARATOR)
+        return re.sub(r"^@[^，,：:\s]+[，,：:\s]+", "", text, count=1) if mentioned else text
+
+    def planned_wait(self, text: str, *, direct: bool, incomplete: bool, bot_call: str = "",
+                     clause: str = "", base_cooldown: float | None = None) -> float:
+        """Plan the wait for a fresh window. A live window also has a remaining deadline."""
+        base = max(0.05, base_cooldown) if base_cooldown is not None else self.base_cooldown
+        extended = self.extended_cooldown if base <= self.base_cooldown else base + 1.5
+        desired = max(base, extended) if incomplete else base
+        if direct and not incomplete:
+            name_only = bool(bot_call and text.casefold().startswith(bot_call.casefold()) and clause in ("", "啊", "呀", "~", "～"))
+            tail = self._effective_direct_tail(text, name_only=name_only, addressed_clause=clause if bot_call else "")
+            desired = min(tail, desired)
+        return min(self.max_cap, desired)
+
     def _spawn(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
@@ -143,6 +161,9 @@ class DebounceBuffer:
             return joined
         half = max(64, max_chars // 2 - 4)
         return f"{joined[:half]}\n...\n{joined[-half:]}"
+
+    def bound_text(self, text: str) -> str:
+        return self._merge_texts([text], max_chars=self.max_turn_chars)
 
     def _consolidate_items(self, items: list[DebounceItem]) -> str:
         speakers: list[str] = []
@@ -285,16 +306,13 @@ class DebounceBuffer:
             if generation != self.generation(umo) or self._slots.get(key) is not slot:
                 return
             is_busy = umo in self._busy_umos
-            bounded_text = self._merge_texts([clean], max_chars=self.max_turn_chars)
+            bounded_text = self.bound_text(clean)
             item = DebounceItem(
                 text=bounded_text, event=event, timestamp=now, msg_id=msg_id, reply_to_id=reply_to_id,
                 mentioned_users=list(mentioned_users or ()), image_attachments=list(image_attachments or ()),
                 user_id=user_id, sender_name=sender_name or user_id,
             )
-            leading = bool(bot_call and bounded_text.casefold().startswith(bot_call.casefold()))
-            clause = bounded_text[len(bot_call):].lstrip(_NAME_SEPARATOR) if leading else bounded_text
-            if direct_tail and mentioned_users:
-                clause = re.sub(r"^@[^，,：:\s]+[，,：:\s]+", "", clause, count=1)
+            clause = self.addressed_clause(bounded_text, bot_call, bool(direct_tail and mentioned_users))
             topic_shift = bool(_TOPIC_SHIFT_RE.match(clause))
             # Shadow turns never claim a live request. An expired batch is closed before insertion.
             if slot.items and (slot.observe_only != observe_only or now - slot.cap_started_at >= slot.eff_cap):
@@ -378,17 +396,11 @@ class DebounceBuffer:
             if incomplete:
                 slot.was_extended = True
 
-            eff_base = max(0.05, float(base_cooldown)) if base_cooldown is not None else self.base_cooldown
-            eff_ext = max(eff_base, self.extended_cooldown if eff_base <= self.base_cooldown else eff_base + 1.5)
             if not slot.due_at:
                 slot.eff_cap = self.max_cap
             remaining_cap = slot.cap_started_at + slot.eff_cap - now
-
-            desired = eff_ext if incomplete else eff_base
-            if slot.direct_speakers and not incomplete:
-                name_only = leading and clause in ("", "啊", "呀", "~", "～")
-                direct_wait = self._effective_direct_tail(bounded_text, name_only=name_only, addressed_clause=clause if bot_call else "")
-                desired = min(direct_wait, desired)
+            desired = self.planned_wait(bounded_text, direct=bool(slot.direct_speakers), incomplete=incomplete,
+                                        bot_call=bot_call, clause=clause, base_cooldown=base_cooldown)
 
             if immediate or remaining_cap <= 0:
                 self._seal_locked(slot, now)

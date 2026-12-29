@@ -15,12 +15,14 @@ from ..models import CoreConfig, GroupChatMode, PacedPlan, PacedSegment, RoomTel
 from ..sdk import ConfigSchemaManager, ReplyContext, ReplyDraft, ReplySentEvent
 from .admin_ops import compute_config_warnings, load_group_profiles, validate_outreach_attachments
 from .autonomy_config import autonomy_save
+from .budget import BudgetBusyError
 from .decision_replay import run_turn_replay as run_turn_replay
 from .outreach_quota import OutreachReservation, hourly_quota_left
 from .platform_send import DeliveryUncertain
 from .scheduler import CoreDialogueScheduler
 from .tuning_sync import deliver_paced_segments
 from .tuning_sync import sync_runtime_tuning as _sync_runtime_tuning
+from .turn_lifecycle import SessionStamp
 
 _SCHEMA_FILE = Path(__file__).resolve().parent.parent / "config_schema.json"
 _CACHED_MGR: ConfigSchemaManager | None = None
@@ -34,6 +36,8 @@ _TAG_META: dict[str, tuple[str, str]] = {
     "member_impression": ("memory", "成员印象与熟识度"),
     "expression_feedback": ("learning", "表达经验与纠偏反馈"),
     "followup_cue": ("memory", "自然回访线索"),
+    "shared_moment": ("memory", "多人共同话题"),
+    "past_exchange": ("memory", "与当前成员的对话"),
     "learning": ("learning", "社交与表达学习"),
     "dynamics_learning": ("learning", "社交与表达学习"),
     "chronicle": ("chronicle", "群聊史记与文化"),
@@ -173,7 +177,7 @@ def reset_full_core_config(
         "group_id": group_id or "",
         **mgr.to_api_payload(updated),
         "group_profiles": load_group_profiles(scheduler),
-        "warnings": compute_config_warnings(scheduler.config),
+        "warnings": compute_config_warnings(scheduler.config, updated),
     }
 
 
@@ -365,6 +369,7 @@ async def dispatch_proactive_outreach(
     attachments: list[dict[str, Any]] | None = None,
     metadata: dict[str, Any] | None = None,
     before_segment: Callable[[], Awaitable[bool]] | None = None,
+    on_receipt: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Safe proactive outreach delivery enforcing scope, cooldown, hourly quota, and pacing."""
     from .reply_output import public_text
@@ -401,7 +406,21 @@ async def dispatch_proactive_outreach(
     if scheduler.is_shadow_mode_for(gid, umo=umo):
         return {"sent": False, "reason": "shadow_mode"}
     now = time.time()
-    sess = scheduler._get_or_create_session(umo, group_id=gid, is_private=is_private, persona_id=persona_id)
+    resolver = getattr(scheduler, "outreach_account", None) if extra_meta.get("autonomy") else None
+    account = existing_sess.bot_id if existing_sess else "bot"
+    if resolver:
+        known = account if account != "bot" else ""
+        account = resolver(umo, known)
+        if not account or account == "bot" or (known and known != account):
+            return {"sent": False, "reason": "account_unavailable"}
+        if existing_sess and not known:
+            existing_sess.bot_id = account
+    sess = scheduler._get_or_create_session(umo, group_id=gid, is_private=is_private, persona_id=persona_id, bot_id=account)
+    stamp = SessionStamp.capture(scheduler, sess)
+
+    def same_origin() -> bool:
+        return stamp.current(scheduler) and (not resolver or resolver(umo, account) == account)
+
     if existing_sess is None and persisted_sess is not None and sess.turn_count == int(persisted_sess.get("turn_count") or 0):
         # Creating a session to deliver an opener isn't an inbound chat event.
         sess.last_activity = float(persisted_sess.get("last_activity") or 0.0)
@@ -442,6 +461,16 @@ async def dispatch_proactive_outreach(
         merged = " ".join(part.text.strip() for part in plan.segments if part.text.strip())
         plan = PacedPlan(segments=[PacedSegment(text=merged, delay_seconds=first.delay_seconds)],
                          total_delay_seconds=first.delay_seconds, mode=plan.mode, backend=plan.backend)
+    if extra_meta.get("autonomy") and extra_meta.get("followup_cue_id"):
+        # The autonomous decision approved one specific follow-up. A draft middleware or a
+        # custom pacer must not replace that question with a new commitment or another topic,
+        # while normal StyleShaper normalization (e.g. stripping markdown) stays allowed.
+        actual_text = "".join(seg.text for seg in plan.segments if seg.text)
+        expected_raw = "".join(clean.split())
+        expected_shaped = "".join(scheduler.pacer.style_shaper.adapt(clean, mode).split())
+        actual_compact = "".join(actual_text.split())
+        if not actual_compact or actual_compact not in {expected_raw, expected_shaped}:
+            return {"sent": False, "reason": "followup_changed"}
     sent_segments: list[str] = []
     sent_attachments: list[dict[str, Any]] = []
     platform_ids: list[str] = []
@@ -464,7 +493,7 @@ async def dispatch_proactive_outreach(
         nonlocal interrupted, dispatch_started
         with reservation.rechecking():
             interrupted = before_segment is not None and not await before_segment()
-        interrupted = (interrupted or not autonomy_allowed() or scheduler._sessions.get(umo) is not sess or sess.cooldown_until > time.time()
+        interrupted = (interrupted or not autonomy_allowed() or not same_origin() or sess.cooldown_until > time.time()
                        or not scheduler.config.is_scope_enabled(gid, is_private=is_private, umo=umo)
                        or scheduler.is_shadow_mode_for(gid, umo=umo))
         # Once any segment passes this gate, a missing receipt cannot prove
@@ -497,6 +526,10 @@ async def dispatch_proactive_outreach(
             await scheduler.budget.run("background", _deliver, provider_id="proactive", acquire_timeout=110.0)
         else:
             await scheduler.budget.run("background", _deliver, provider_id="proactive")
+    except BudgetBusyError:
+        if reason == "group_affairs" and not dispatch_started:
+            return {"sent": False, "reason": "budget_busy", "dispatch_started": False}
+        raise
     except DeliveryUncertain:
         # Do not count a success or let a second concurrent request reuse an
         # in-flight slot after an ambiguous OneBot timeout. A lease expires in an hour.
@@ -512,8 +545,18 @@ async def dispatch_proactive_outreach(
     sent_at = first_sent[0]
     actual = "\n".join(seg for seg in sent_segments if seg)
     bot_mid = platform_ids[0] if platform_ids else f"b_{uuid.uuid4().hex[:12]}"
+    result = {"sent": True, "segments": sent_segments, "attachments": sent_attachments, "reason": reason,
+              "sent_at": sent_at, "platform_msg_ids": platform_ids, "bot_id": stamp.bot_id}
+    if not same_origin():
+        return {**result, "stale_receipt": True}
+    if on_receipt:
+        await on_receipt(result)
+    if not same_origin():
+        return {**result, "stale_receipt": True}
     if base_meta.get("autonomy") and actual:
         async with sess.lock:
+            if not same_origin():
+                return {**result, "stale_receipt": True}
             # Only verified autonomous openers, never replies to an earlier promise or postscript.
             own_topic = bool(platform_ids and reason in {"autonomy:musing", "autonomy:discussion"}
                              and not (base_meta.get("postscript") or base_meta.get("followup_cue_id")))
@@ -531,11 +574,10 @@ async def dispatch_proactive_outreach(
     await scheduler.hub.bus.emit(
         "after_reply_sent",
         ReplySentEvent(
-            umo=umo, group_id=gid, reply_text=actual or draft.text, segments=sent_segments,
+            umo=umo, group_id=gid, reply_text=actual, segments=sent_segments,
             persona_id=draft.persona_id, timestamp=sent_at,
             metadata={**base_meta, "attachments": sent_attachments, "bot_msg_id": bot_mid,
                       "platform_msg_ids": platform_ids},
         ),
     )
-    return {"sent": True, "segments": sent_segments, "attachments": sent_attachments, "reason": reason,
-            "sent_at": sent_at, "platform_msg_ids": platform_ids, "bot_id": sess.bot_id}
+    return result

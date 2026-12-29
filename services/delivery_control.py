@@ -25,6 +25,7 @@ from .turn_lifecycle import SessionStamp, current_turn
 
 if TYPE_CHECKING:
     from ..models import GroupChatMode, PacedPlan, RoutingResult
+    from .pacer import ReplyRhythm
     from .scheduler import CoreDialogueScheduler, UMOSession
 
 logger = logging.getLogger("chat_dynamics.delivery")
@@ -45,6 +46,8 @@ class ActiveDelivery:
     dispatch_started: bool = False
     initial_dag: Any = None
     turn: Any = None
+    silence_reason: str = ""
+    rhythm: ReplyRhythm | None = None
 
 
 def register_active_delivery(
@@ -444,7 +447,10 @@ async def build_and_deliver_draft(
         scheduler.room_budget.record_ambient_skip(umo)
         scheduler.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action="ignore", reason="ambient_self_skip", backend="reply_gate", confidence=1.0)
         if snapshot_id > 0:
-            scheduler.store.update_decision_snapshot_action(snapshot_id, action="ambient_self_skip", decision_json={**decision.to_dict(), "should_reply": False, "action": "ambient_self_skip", "reason": "ambient_self_skip"})
+            scheduler.store.update_decision_snapshot_action(snapshot_id, action="ambient_self_skip", decision_json={
+                **decision.to_dict(), "should_reply": False, "action": "ambient_self_skip",
+                "reason": "ambient_self_skip", "delivery_status": "silent",
+            })
         return False
     draft = ReplyDraft(umo=umo, group_id=group_id, persona_id=persona_id, text=(draft_text or "").strip(), attachments=[] if short_close else staged_atts, metadata={"decision": decision.to_dict(), "trigger_msg_id": msg_id})
     if group_id and not sess.is_private:
@@ -459,6 +465,7 @@ async def build_and_deliver_draft(
     draft.text = guard_private_image_reaction(ctx, scheduler.pacer.style_shaper.clean_media_placeholders(public_text(draft.text)))
     draft.text = ground_clock_claim(ctx, draft.text)
     if has_unsupported_punctuation_claim(ctx, draft.text):
+        delivery.silence_reason = "unsupported_punctuation_claim"
         scheduler.store.record_decision(
             umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action="ignore",
             reason="unsupported_punctuation_claim", backend="reply_gate", confidence=1.0,
@@ -466,6 +473,8 @@ async def build_and_deliver_draft(
         return False
     if not sess.is_private and not short_close and ts.is_ambient_skip_reply(draft.text):
         draft.text = ""
+        if not draft.attachments:
+            delivery.silence_reason = "ambient_self_skip"
     if cancel_ev.is_set() or not scheduler.debounce.is_turn_current(turn) or draft.suppress or (not draft.text.strip() and not draft.attachments):
         return False
     if short_close:
@@ -473,7 +482,9 @@ async def build_and_deliver_draft(
             reason = "closure_skip" if ts.is_ambient_skip_reply(draft.text) else "closure_invalid"
             scheduler.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action="close", reason=reason, backend="reply_gate", confidence=1.0)
             if snapshot_id > 0:
-                scheduler.store.update_decision_snapshot_action(snapshot_id, action="close", decision_json={**decision.to_dict(), "should_reply": False, "reason": reason})
+                scheduler.store.update_decision_snapshot_action(snapshot_id, action="close", decision_json={
+                    **decision.to_dict(), "should_reply": False, "reason": reason, "delivery_status": "silent",
+                })
             return False
         draft.attachments = []
     if ctx.extra.get("_local_catchup") and draft.text.strip() and not short_close:
@@ -484,10 +495,11 @@ async def build_and_deliver_draft(
             text=draft.text, mode=vibe_mode, input_text=target_text, mpm=mpm,
             elapsed_gen_seconds=_pacing_elapsed(ctx, trace, budget_enter, time.monotonic(),
                                                 is_private=sess.is_private, short_close=short_close),
-            delay_scale=decision.delay_scale,
+            delay_scale=decision.delay_scale, rhythm=delivery.rhythm,
             jitter_seed=f"{umo}:{msg_id}", target_length="brief" if short_close else decision.length, is_private=sess.is_private,
         )
         if short_close and (len(plan.segments) != 1 or not ts.is_short_group_closure(plan.segments[0].text)):
+            delivery.silence_reason = "closure_invalid"
             return False
     else:
         plan = PacedPlan(segments=[PacedSegment(text="", delay_seconds=0.0)], mode=vibe_mode.value, backend="attachment_only")

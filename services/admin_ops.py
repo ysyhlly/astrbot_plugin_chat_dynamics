@@ -56,8 +56,11 @@ def load_conf_schema() -> dict[str, Any]:
         return {}
 
 
-def compute_config_warnings(cfg: CoreConfig) -> list[dict[str, str]]:
+def compute_config_warnings(cfg: CoreConfig, full: dict | None = None) -> list[dict[str, str]]:
     warnings: list[dict[str, str]] = []
+    if full and full.get("debounce_max_cap", 10) < max(full.get("debounce_seconds", 2), full.get("debounce_extended_cooldown", 5)):
+        warnings.append({"code": "debounce_cap", "level": "info",
+                         "message": f"基础或补充等待超过合并上限，本批最长等待 {full['debounce_max_cap']:g} 秒。"})
     if not cfg.enable:
         warnings.append({"code": "disabled", "level": "warning", "message": "群间核心当前已关闭，不会处理任何群聊消息。"})
     if cfg.enable and not cfg.takeover_all and not cfg.takeover_groups:

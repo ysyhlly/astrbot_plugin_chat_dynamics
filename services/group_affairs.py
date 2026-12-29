@@ -226,7 +226,7 @@ def _retryable(result):
         return False
     if any(result[key] != [] for key in receipts if key in result):
         return False
-    if result.get("reason") == "no_delivery":
+    if result.get("reason") in {"no_delivery", "budget_busy"}:
         return result.get("dispatch_started") is False
     return result.get("reason") in (
         "delivery_interrupted", "cooldown_active", "hourly_quota_exceeded",

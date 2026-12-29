@@ -5,6 +5,9 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from ..defaults import DEFAULT_MAX_TURN_CHARS
+from .debounce import DebounceBuffer
+
 if TYPE_CHECKING:
     from ..models import ConversationNode, DebounceResult
     from .conversation_dag import ConversationDAG
@@ -18,6 +21,7 @@ def resolve_batch_dag_node(
     *,
     bot_id: str,
     now: float,
+    max_chars: int = DEFAULT_MAX_TURN_CHARS,
 ) -> tuple[ConversationNode, str, str, dict[str, Any]]:
     """Resolve/update the primary DAG node for a planned batch without polluting multi-speaker nodes."""
     primary = plan.primary_item
@@ -56,8 +60,9 @@ def resolve_batch_dag_node(
                 or it.msg_id in plan.merged_msg_ids
                 or not (it.msg_id and it.msg_id in dag.nodes)
             ]
-            dag_text = "\n".join(it.text.strip() for it in dag_items if it.text and it.text.strip())
-            node.text = dag_text or target_text
+            node.text = target_text
+            if len(dag_items) != len(plan.target_items):
+                node.text = DebounceBuffer._merge_texts([it.text for it in dag_items], max_chars=max_chars) or target_text
         node.mentioned_users = list(dict.fromkeys([*node.mentioned_users, *merged_mentions]))
         if not node.reply_to_id and first_reply_id:
             node.reply_to_id = first_reply_id

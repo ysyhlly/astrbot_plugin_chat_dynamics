@@ -56,6 +56,7 @@ class AutonomyService:
         self._worker: asyncio.Task[None] | None = None
         self._handle = handle
         self._postscripts: dict[str, dict[str, Any]] = {}
+        self.pending_stops: dict[tuple[str, str], dict[tuple[str, str], float]] = {}
         self._interest_seen: dict[tuple[str, str, str], float] = {}
         if handle is not None:
             handle.on("after_reply_sent", lambda event: postscript.on_reply_sent(self, event), priority=75)

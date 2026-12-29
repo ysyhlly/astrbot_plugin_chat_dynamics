@@ -13,7 +13,7 @@ from .. import scope
 from ..models import DebounceItem, DebounceResult
 from ..sdk import PersonaChangedEvent, TurnEvent
 from ..store.group_activity import note_input
-from . import autonomy_feedback
+from . import autonomy_feedback, media_intake
 from . import delivery_control as dc
 from . import image_context as img_ctx
 from . import tuning_sync as ts
@@ -35,7 +35,7 @@ logger = logging.getLogger("chat_dynamics.scheduler")
 async def ingest_message(
     self: CoreDialogueScheduler, *, umo: str, group_id: str, user_id: str, sender_name: str, text: str,
     msg_id: str = "", reply_to_id: str = "", mentioned_users: list[str] | None = None,
-    persona_id: str = "", persona_prompt: str = "", bot_id: str = "bot", is_private: bool = False, event: Any = None,
+    persona_id: str | None = None, persona_prompt: str | None = None, bot_id: str = "bot", is_private: bool = False, event: Any = None,
     timestamp: float | None = None, immediate: bool = False, dispatch_async: bool = False,
     metadata: dict[str, Any] | None = None,
     observe_only: bool = False, session_generation: int | None = None,
@@ -49,7 +49,10 @@ async def ingest_message(
         return False
     observe_only = observe_only or self.is_shadow_mode_for(group_id, umo=umo)
     extra_meta = dict(metadata or {})
-    resolved_p_prompt = (persona_prompt or str(extra_meta.pop("_persona_prompt", "") or "")).strip()
+    meta_prompt = extra_meta.pop("_persona_prompt", None)
+    if persona_prompt is None:
+        persona_prompt = meta_prompt
+    resolved_p_prompt = str(persona_prompt or "").strip()
     clean = (text or "").strip() or ("[图片]" if extra_meta.get("image_attachments") else "")
     cmd_prefix = str(self.runtime_tuning.get("command_prefix") or "/")
     if not clean or is_command_text(clean, prefixes=(cmd_prefix, "/")):
@@ -63,15 +66,16 @@ async def ingest_message(
         return True
     mid = mid or f"m_{uuid.uuid4().hex[:12]}"
     mentions = list(mentioned_users or ())
-    sess = self._get_or_create_session(umo, group_id=group_id, is_private=is_private, persona_id=persona_id, bot_id=bot_id)
+    sess = self._get_or_create_session(umo, group_id=group_id, is_private=is_private, persona_id=persona_id or "", bot_id=bot_id)
     async with sess.lock:
         if self._sessions.get(umo) is not sess or generation != self.debounce.generation(umo):
             return False
-        if ((persona_id and (sess.turn_count or sess.persona_id) and sess.persona_id != persona_id)
-                or (sess.bot_id and bot_id and sess.bot_id != bot_id and sess.turn_count)):
+        changed = persona_id is not None and sess.persona_id != persona_id
+        if changed or (sess.bot_id and bot_id and sess.bot_id != bot_id and (sess.turn_count or sess.dag.nodes)):
             self.cancel_user_delivery(umo)
             self.debounce.evict_session(umo)
             sess.dag = ConversationDAG(umo)
+            sess.recent_forwards.clear()
             sess.last_reply_at = 0.0
             sess.previous_state, sess.last_decision = "observing", None
             sess.persona_prompt, sess.persona_prompt_at = "", 0.0
@@ -85,13 +89,12 @@ async def ingest_message(
         elif group_id and not is_private and is_incoming_sticker(event, extra_meta.get("image_attachments")):
             node_meta["is_sticker"] = True
         persona_changed: PersonaChangedEvent | None = None
-        if persona_id and sess.persona_id and sess.persona_id != persona_id:
-            persona_changed = PersonaChangedEvent(umo=umo, old_persona_id=sess.persona_id, new_persona_id=persona_id, timestamp=now)
-            sess.persona_prompt, sess.persona_prompt_at = "", 0.0
-        if persona_id:
+        if changed and sess.persona_id:
+            persona_changed = PersonaChangedEvent(umo=umo, old_persona_id=sess.persona_id, new_persona_id=persona_id or "", timestamp=now)
+        if persona_id is not None:
             sess.persona_id = persona_id
-        if resolved_p_prompt:
-            sess.persona_prompt, sess.persona_prompt_at = resolved_p_prompt, time.monotonic()
+        if persona_prompt is not None:
+            sess.persona_prompt, sess.persona_prompt_at = resolved_p_prompt, time.monotonic() if resolved_p_prompt else 0.0
         if bot_id:
             sess.bot_id = bot_id
         sess.last_activity, sess.last_dispatch_async = now, bool(dispatch_async)
@@ -121,6 +124,8 @@ async def ingest_message(
             turn_meta.get("at_all") or mentions or (reply_sender_id and not continues_self)
             or calls_peer(sess.dag, node, bot_id, tuple(self.config.bot_names))
         )
+        if not observe_only and not addressed_elsewhere and not blocked and not extra_meta.get("image_attachments"):
+            media_intake.link_forward(sess, event, node, self.runtime_tuning)
         bot_call = match_bot_call(clean, self.config.bot_names) if group_id and not is_private and not addressed_elsewhere and not reply_to_id and not mentions else ""
         turn_meta["feedback_target"] = self.router.feedback_target(
             sess.dag, node, bot_id=bot_id, direct=bool(is_private or explicit_mention or bot_call), bot_names=tuple(self.config.bot_names),

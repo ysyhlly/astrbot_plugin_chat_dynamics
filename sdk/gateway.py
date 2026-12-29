@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
@@ -14,6 +13,8 @@ from typing import Any
 
 from . import embedding
 from .embed_cache import EmbedCache
+from .gateway_capacity import GatewayCapacity
+from .gateway_errors import _format_exc, sanitize_error_text
 from .gateway_scope import _CALLER, _BgJob
 from .gateway_scope import _ScopedLLMGateway as _ScopedLLMGateway
 from .usage import TokenUsageRecord, _as_nonneg_int, parse_usage, token_total
@@ -28,33 +29,6 @@ _IN_BG_JOB: ContextVar[str | None] = ContextVar("_dynamics_sdk_in_bg", default=N
 _PUBLIC_JOB = ContextVar("_dynamics_public_job", default=False)
 _BG_MAX_DEFER_SECONDS = 45.0
 _BG_MIN_ACQUIRE_SECONDS = 60.0
-_SECRET_PATTERNS = (
-    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*"), r"\1[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
-    (
-        re.compile(r"(?i)(api[_-]?key|authorization|x-api-key|access[_-]?token|secret|token)(\s*[:=]\s*[\"']?)[^\s\"',;{}]+([\"']?)"),
-        r"\1\2[REDACTED]\3",
-    ),
-)
-
-
-def sanitize_error_text(text: str, *, max_len: int = 240) -> str:
-    """Redact credentials/tokens and collapse whitespace for safe error storage & display."""
-    cleaned = str(text or "").strip()
-    for pattern, repl in _SECRET_PATTERNS:
-        cleaned = pattern.sub(repl, cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 3].rstrip() + "..."
-    return cleaned
-
-
-def _format_exc(exc: BaseException, *, timeout: float | None = None) -> str:
-    detail = sanitize_error_text(str(exc), max_len=240)
-    name = type(exc).__name__
-    if isinstance(exc, TimeoutError) and timeout is not None:
-        return f"{name} (timeout={timeout}s): {detail}" if detail else f"{name} (timeout={timeout}s)"
-    return f"{name}: {detail}" if detail else name
 
 
 class LLMGateway:
@@ -74,7 +48,7 @@ class LLMGateway:
         self._bg_workers = max(1, bg_workers)
         self._bg_per_plugin_limit = max(1, bg_per_plugin_limit)
         self._timeout = default_timeout
-        self._sem: asyncio.Semaphore | None = None
+        self._sem: GatewayCapacity | None = None
         self._sem_loop: asyncio.AbstractEventLoop | None = None
         self._bg_q: asyncio.Queue[_BgJob] | None = None
         self._bg_tasks: list[asyncio.Task[None]] = []
@@ -82,6 +56,7 @@ class LLMGateway:
         self._bg_owner_counts: dict[str, int] = {}
         self._bg_inflight: dict[asyncio.Task[Any], _BgJob] = {}
         self._backends: dict[str, Callable[..., Awaitable[Any]] | None] = {"chat": None, "rerank": None, "embed": None}
+        self._binding = {kind: 0 for kind in self._backends}
         self._usage_policy: Any = None
         self._budget: Any = None
         self._usage_listener: Callable[[TokenUsageRecord], Any] | None = None
@@ -96,6 +71,7 @@ class LLMGateway:
 
     def bind_chat(self, fn: Callable[..., Awaitable[str]] | None, *, resolve_service=None) -> None:
         self.chat_generation += 1
+        self._binding["chat"] += 1
         self._chat_service = resolve_service
         self._backends["chat"] = fn
 
@@ -104,10 +80,21 @@ class LLMGateway:
             return self._chat_service(provider_id)
         return frozenset({"id:" + provider_id}) if provider_id and self._backends["chat"] else frozenset()
 
+    def chat_retry_after(self, provider_id: str = "") -> float:
+        """Read the live circuit without reserving a foreground recovery probe."""
+        retry = getattr(self._budget, "circuit_retry_after", None)
+        if not callable(retry):
+            return 0.0
+        if provider_id:
+            return retry(provider_id)
+        return max((retry(k[3:]) for k in self.resolve_chat_service("") if k.startswith("id:")), default=0.0)
+
     def bind_rerank(self, fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None) -> None:
+        self._binding["rerank"] += 1
         self._backends["rerank"] = fn
 
     def bind_embed(self, fn: Callable[..., Awaitable[list[list[float]]]] | None, *, resolve_route=None) -> None:
+        self._binding["embed"] += 1
         if self._backends["embed"] is not fn or self._embedding_route is not resolve_route:
             self.clear_embed_cache()
         self._embedding_route = resolve_route
@@ -120,10 +107,9 @@ class LLMGateway:
     def unbind_all(self) -> None:
         """Clear bound host backends, budget scheduler, and embed cache (safe on Core unload/hot-reload)."""
         self.bind_chat(None)
-        self._embedding_route = None
-        self._backends = {"chat": None, "rerank": None, "embed": None}
+        self.bind_rerank(None)
+        self.bind_embed(None)
         self._budget = None
-        self._embed_cache.clear()
 
     def clear_embed_cache(self) -> None:
         """Clear the short-TTL embedding cache and any tracked in-flight keys."""
@@ -135,8 +121,8 @@ class LLMGateway:
             new_limit = max(1, min(32, int(concurrency_limit)))
             if new_limit != self._limit:
                 self._limit = new_limit
-                self._sem = None
-                self._sem_loop = None
+                if self._sem is not None:
+                    self._sem.resize(new_limit)
         if default_timeout is not None:
             self._timeout = max(1.0, float(default_timeout))
 
@@ -241,24 +227,31 @@ class LLMGateway:
         fn = self._backends.get(kind)
         if fn is None:
             raise RuntimeError(f"LLMGateway '{kind}' backend is not bound.")
+        binding = self._binding[kind]
         eff_timeout = self._timeout if timeout is None else timeout
         pid = str(kwargs.get("provider_id") or "").strip()
         circuit = getattr(self._budget, "provider_circuit", None)
 
+        async def dispatch() -> Any:
+            # wait_for can schedule a child task after the old registration was removed.
+            caller = _CALLER.get()
+            if caller is not None and caller._gw is self:
+                caller.require_active()
+            if binding != self._binding[kind]:
+                raise RuntimeError(f"LLMGateway '{kind}' backend changed while waiting.")
+            return await fn(*args, **kwargs)
+
         async def _exec_sem() -> Any:
             loop = asyncio.get_running_loop()
             if self._sem is None or self._sem_loop is not loop:
-                self._sem, self._sem_loop = asyncio.Semaphore(self._limit), loop
+                self._sem, self._sem_loop = GatewayCapacity(self._limit), loop
             async with self._sem:
-                caller = _CALLER.get()
-                if caller is not None and caller._gw is self:
-                    caller.require_active()
                 # SDK jobs and nested replies already hold admission. All paths
                 # must still check the model after waiting for this semaphore.
                 with circuit(pid, nested=True) if callable(circuit) else nullcontext():
                     self._stats["inflight"] += 1
                     try:
-                        res = await asyncio.wait_for(fn(*args, **kwargs), timeout=eff_timeout)
+                        res = await asyncio.wait_for(dispatch(), timeout=eff_timeout)
                         self._stats["completed"] += 1
                         return res
                     except Exception:

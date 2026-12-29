@@ -84,12 +84,15 @@ def select_blocks(ctx: ReplyContext) -> list[tuple[str, str]]:
     """Project the supplied blocks once, without modifying prefetch data or injection ids."""
     purpose = _purpose(ctx)
     blocks = [(_tag(block), block) for raw in ctx.system_blocks if (block := (raw or "").strip())]
+    has_specific_history = any(tag in {"shared_moment", "followup_cue"} for tag, _ in blocks)
     feedback = [line for tag, block in blocks if tag == "expression_feedback" for line in block.splitlines()[1:]]
     result: list[tuple[str, str]] = []
     optional: list[tuple[int, str, str]] = []
     remaining = _LIMITS[purpose]
     named_lookup = purpose == "standard" and named_person_question(ctx.trigger_text)
     for tag, block in blocks:
+        if tag == "past_exchange" and has_specific_history:
+            continue
         if named_lookup and tag == "worldbook" and len(block) <= 680:
             # Keep the complete persona-scoped match including its behavior and spoiler guard.
             result.append((tag, block))
@@ -116,7 +119,10 @@ def select_blocks(ctx: ReplyContext) -> list[tuple[str, str]]:
             if not body:
                 continue
             block = "[member_impression]\n" + body
-        if remaining is not None and tag in {"learning", "member_impression", "expression_feedback", "memory", "world_now", "followup_cue"}:
+        if remaining is not None and tag in {
+            "learning", "member_impression", "expression_feedback", "memory", "world_now",
+            "followup_cue", "shared_moment", "past_exchange",
+        }:
             remaining -= len(block) + 2
         result.append((tag, block))
     # World has already matched the current topic. Prefer it over generic style tips.

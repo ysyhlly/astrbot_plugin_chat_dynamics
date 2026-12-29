@@ -81,7 +81,7 @@ def attached_reference(text: str, *, local: bool, attached: bool) -> bool:
 
 # Keep refusal local to a clause. A question such as 要不要看图片 has no refusal,
 # and 别 in 别人、识别 or 特别 is not an imperative.
-_SENSITIVE = re.compile(r"身份证|银行卡|护照|住址|病历|验证码|隐私|私密")
+_SENSITIVE = re.compile(r"身份证|银行卡|护照|住址|病历|验证码|隐私(?!政策|协议|条款|声明|设置|开关|模式|保护)|私密(?!空间|模式)")
 _REFUSAL = (
     r"(?<![特区识分告判类个差离鉴])别(?!人|的|处|家)|(?<!要)不要|(?<!能)不能|(?<!可)不可以"
     r"|(?:能不能|可不可以|能否|可以|要不要|请你?)不|不许|不准|不用|不需要|不想让|不希望|不允许|禁止|严禁|勿|无需|不(?=看|读|保存|转发|分享|缓存|上传|下载)"
@@ -102,23 +102,28 @@ def sensitive_image(text: str) -> bool:
     words = re.sub(r"(联网|上网|搜索|查资料|使用工具)(?=只|直接|就|仅|本地|帮我(?:看|读))", r"\1，", words)
     # Preserve the user's independent permission to *read*, never to share.
     words = re.sub(r"(?:不可以|不能|不要|不许|不准|禁止|别)转发[，,。；;](?=(?:请|只|就|直接)?(?:读图|看图|识别|读取))", "", words)
+    # Ignore problem reports about a file/app failing to upload or save (e.g. "文件不能上传了，帮我看报错图").
+    words = re.sub(r"(?:文件|附件|视频|软件|程序|系统|页面|这里|它)?不能(?:上传|下载|转发|保存)(?:了|上去|失败|报错)", "", words)
     return bool(_SENSITIVE.search(words) or _DECLINED.search(words))
+
+
+def images_disabled(tuning) -> bool:
+    # Standalone SDK callers without a media policy retain native image support.
+    return bool(tuning.get("media_privacy_strict") or tuning.get("media_understand_reply_enabled") is False)
 
 
 def shield_incoming(tuning, text: str, meta: dict[str, Any], quoted) -> bool:
     """Remove a declined image before indexing, download, middleware and reply prefetch."""
-    if not tuning.get("vision_provider"):
-        return False
     declined = bool(quoted and quoted.metadata.get("image_blocked"))
     if not (declined or meta.get("image_attachments") or meta.get("reply_image_attachments")):
         return False
     quote = str(meta.get("reply_text") or meta.get("reply_to_text") or getattr(quoted, "text", "") or "")
     from . import astra_vision
-    if tuning.get("vision_provider") == astra_vision.PROVIDER:
+    if astra_vision.candidate(tuning) or not tuning.get("vision_provider"):
         declined = declined or any(astra_vision.keep_local(words) for words in (
             text, quote, meta.get("reply_to_text"), getattr(quoted, "text", "")
         ))
-    if (declined or tuning.get("media_privacy_strict", True) or not tuning.get("media_understand_reply_enabled")
+    if (declined or images_disabled(tuning)
             or sensitive_image(text) or sensitive_image(quote)):
         meta.pop("image_attachments", None)
         meta.pop("reply_image_attachments", None)

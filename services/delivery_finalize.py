@@ -83,7 +83,7 @@ async def finalize_sent_reply(
         sent_att_records=sent_att_records, reply_ctx=reply_ctx, platform_msg_ids=collected_ids,
     )
     sent_event = ReplySentEvent(
-        umo=umo, group_id=group_id, reply_text=sent_joined or draft_text, segments=sent_segments,
+        umo=umo, group_id=group_id, reply_text=sent_joined, segments=sent_segments,
         persona_id=persona_id, timestamp=reply_ts, metadata=metadata,
     )
     if not defer_emit:

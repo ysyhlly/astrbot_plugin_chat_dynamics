@@ -17,7 +17,7 @@ import httpx
 
 from ..sdk import model_profiles as profiles
 from . import astra_vision, vision_focus
-from .image_intent import comparison_missing, history_image_limit, sensitive_image
+from .image_intent import comparison_missing, history_image_limit, images_disabled, sensitive_image
 from .image_loader import _load_image_base64
 from .local_tasks import local_endpoint
 from .reply_output import public_text
@@ -75,7 +75,7 @@ def image_support(provider: Any) -> bool | None:
 
 def protect_host_event(event, tuning):
     """Constrain only the current host pipeline snapshot. Never mutate a shared profile."""
-    if not str(getattr(event, "unified_msg_origin", "")).startswith("夏目安安:"):
+    if not tuning.get("vision_provider") and not images_disabled(tuning):
         return
     try:
         from astrbot.core.config.runtime import current_message_config
@@ -96,22 +96,25 @@ def protect_host_event(event, tuning):
             for part in parts) and "[图片]" not in str(getattr(event, "message_str", "")):
         return
     selected = tuning.get("vision_provider")
-    reader = selected if profiles.supports(selected, "vision") else profiles.DEFAULT_ID
-    model = scope.config.setdefault("agent", {}).setdefault("config", {}).setdefault("model", {})
-    model.update(provider_id=reader, fallback_provider_ids=[])
+    # Remote attachments are authorized only inside VisionTurn. Disable host-side
+    # captioning for this event instead of selecting an unrelated local model.
+    reader = selected if not images_disabled(tuning) and profiles.supports(selected, "vision") else ""
     scope.config.setdefault("provider_settings", {})["default_image_caption_provider_id"] = reader
     scope.config.setdefault("provider_ltm_settings", {})["image_caption_provider_id"] = reader
-    if callable(getattr(event, "set_extra", None)):
-        event.set_extra("selected_provider", reader)
-    if (tuning.get("media_privacy_strict", True) or not tuning.get("media_understand_reply_enabled")
-            or not profiles.supports(tuning.get("vision_provider"), "vision") or sensitive_image(str(getattr(event, "message_str", "")))):
+    if reader:
+        model = scope.config.setdefault("agent", {}).setdefault("config", {}).setdefault("model", {})
+        model.update(provider_id=reader, fallback_provider_ids=[])
+        if callable(getattr(event, "set_extra", None)):
+            event.set_extra("selected_provider", reader)
+    if (not reader or tuning.get("media_privacy_strict", True) or not tuning.get("media_understand_reply_enabled")
+            or sensitive_image(str(getattr(event, "message_str", "")))):
         if callable(suppress := getattr(event, "should_call_llm", None)):
             suppress(True)
 
 
 def allowed(ctx, tuning):
     pid = tuning.get("vision_provider")
-    if pid == astra_vision.PROVIDER:
+    if astra_vision.candidate(tuning):
         if not astra_vision.permitted(ctx, tuning):
             return False
     elif not profiles.supports(pid, "vision") or not tuning.get("media_understand_reply_enabled"):
@@ -219,10 +222,15 @@ class VisionTurn:
     def __init__(self, llm, ctx, tuning, provider):
         self.llm, self.umo, self.ctx = llm, ctx.umo, ctx
         self.pid = tuning.get("vision_provider")
-        self.astra = self.pid == astra_vision.PROVIDER
+        self.astra = astra_vision.candidate(tuning)
+        self.binding = None
         self.pending = None
         self.enabled = allowed(ctx, tuning)
         self.provider = provider
+        if self.enabled and self.astra:
+            # Resolve at turn creation. Missing bindings must fail closed at query time.
+            with contextlib.suppress(ValueError):
+                self.binding = astra_vision.binding(provider, self.pid)
         ic = ctx.extra.get("_image_context") or {}
         self.handles = {str(h) for ids in (ic.get("available_by_msg") or {}).values() for h in ids}
         self.handles.update(str(row["image_id"]) for row in ic.get("cold_handles", ()) if row.get("image_id"))
@@ -246,7 +254,8 @@ class VisionTurn:
             t0 = time.monotonic()
             try:
                 if self.astra:
-                    astra_vision.validate(self.provider)
+                    if astra_vision.binding(self.provider, self.pid) != self.binding:
+                        raise ValueError("Astra provider changed")
                     self.pending = (tuple(refs), prompt, system, task)
                 else:
                     local_endpoint(self.provider, vision=True, provider_id=self.pid)
@@ -308,7 +317,8 @@ def authorize_astra(umo, provider, refs, prompt, system, task, tuning):
     selected, _ = choose_images(turn.ctx, extract_image_urls(items))
     if selected != list(refs):
         raise ValueError("Selected images changed")
-    astra_vision.validate(provider)
+    if astra_vision.binding(provider, turn.pid) != turn.binding:
+        raise ValueError("Astra provider changed")
 
 
 def missing_image(ctx):
@@ -323,6 +333,13 @@ def missing_image(ctx):
 def unavailable_input(ctx) -> str | None:
     """Resolve absent or blocked images before editing, tools or host generation."""
     images = ctx.extra.get("_image_context") or {}
+    tuning = ctx.extra.get("_vision_tuning") or {}
+    if ctx.extra.get("_missing_forward"):
+        return "引用的聊天记录没能核实，请把合并转发原件再发一次。"
+    if images_disabled(tuning):
+        ctx.extra["_omit_inspect"] = True
+        if images.get("attached_count") or ctx.extra.get("image_attachments") or ctx.extra.get("reply_image_attachments"):
+            return unavailable(ctx, blocked=True)
     if images.get("blocked"):
         return unavailable(ctx, blocked=True)
     if ctx.extra.get("_missing_media_image") or (not ctx.extra.get("_group_video") and images.get("missing_quote")):
@@ -361,7 +378,15 @@ async def prepare(ctx, turn, refs, system, prompt):
     action = bool(actions)
     upstream = getattr(turn, "astra", False)
     if mixed and upstream:
-        return unavailable(ctx, blocked=True), prompt
+        from .media_intake import transient
+
+        payload = transient(ctx, turn.provider, provider_id=turn.pid)
+        if not payload:
+            return unavailable(ctx, blocked=True), prompt
+        ctx.extra.update(_tool_profile="vision", _tool_count=0)
+        prompt += mapping + payload
+        answer = await turn.query(chosen, prompt, system + "\n" + astra_vision.INSTRUCTIONS, task="vision_reply")
+        return answer or unavailable(ctx), prompt
     if not mixed and (upstream or (not action and not turn.handles)):
         ctx.extra.update(_tool_profile="vision", _tool_count=0)
         if upstream:

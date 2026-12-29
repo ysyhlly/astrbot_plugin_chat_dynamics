@@ -125,7 +125,15 @@ def limited(evidence: dict[str, Any]) -> bool:
     return mode not in {"full_text", "full_video"}
 
 
-def opening_prompt(character: str, intent: dict[str, Any], *, retry: bool = False) -> str:
+_STRATEGIES = {
+    "reduce_pressure": "这次不要提问、点名或催人回应。只说一句轻松的新感受，容易打扰就 [SKIP]。",
+    "change_angle": "换一个更具体的日常切口，简短说自己的观察，别再抛问题或追问。",
+    "share_detail": "可以用一句具体的小细节带出自己的偏好，给别人留点接话的空间。",
+    "easy_question": "若确实好奇，可以问一个不需要背景知识就能回答的小问题。别默认别人认同或有义务回复。",
+}
+
+
+def opening_prompt(character: str, intent: dict[str, Any], *, retry: bool = False, strategy: str = "") -> str:
     """No room history, unrelated activities or private reflection for an outside topic."""
     info = intent.get("reading") or {}
     topic = str(intent.get("topic") or "").strip()[:64]
@@ -156,6 +164,8 @@ def opening_prompt(character: str, intent: dict[str, Any], *, retry: bool = Fals
     lines.append(json.dumps(material, ensure_ascii=False))
     if retry:
         lines.append("重写一次。不要依赖原文，直接点明一个具体事物，只问或只说一句跟它有关的日常小事。")
+    if strategy in _STRATEGIES:
+        lines.append(_STRATEGIES[strategy])
     lines.append("直接发你想说的那一句，或 [SKIP]。")
     return "\n".join(line for line in lines if line)
 

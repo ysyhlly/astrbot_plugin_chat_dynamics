@@ -7,7 +7,7 @@ import logging
 import re
 
 from ..models import CoreConfig
-from . import astra_vision, group_video, service_identity
+from . import group_video, service_identity
 from . import model_plan as plan
 from .console_ops import load_full_core_config
 from .model_catalog import by_id, discover, public_id
@@ -184,20 +184,22 @@ class ModelCenter:
             label = task["group"] + " · " + task["label"]
             if not item:
                 messages.append(label + "的服务不可用。")
-            elif key == plan.CORE + ".vision_provider" and current[key] == astra_vision.PROVIDER:
+            elif key == plan.CORE + ".vision_provider" and "astra_vision" in item:
                 cfg = self.sc.runtime_tuning
                 scope = cfg.get("astra_vision_scope")
                 if (scope not in ("groups", "groups_private") or not cfg.get("media_understand_reply_enabled")
                         or cfg.get("media_privacy_strict", True) or lock or self.local_text):
-                    messages.append("安安的 Astra 识图尚未开启或受隐私设置限制。可在配置中心调整。")
+                    messages.append("Astra 图像识别尚未开启或受隐私设置限制。可在配置中心调整。")
                 elif item["images"] is not True:
                     messages.append("Astra 当前未声明图片能力，无法识图。")
+                elif not item["astra_vision"]:
+                    messages.append("所选提供商未通过 Astra 识图检查，请在 AstrBot 核对模型和服务地址。")
                 else:
                     where = "群聊和私聊" if scope == "groups_private" else "群聊"
                     video = ""
                     if group_video.enabled(cfg):
                         video = "，群视频会发送采样画面" + ("和音轨" if cfg["astra_group_video"] == "av" else "")
-                    messages.append(f"安安已允许 Astra 处理{where}中选中的图片{video}。内容通过网关发送到上游。")
+                    messages.append(f"已允许 Astra 处理{where}中选中的图片{video}。内容发送至所选提供商。")
             elif role == "vision" and not item["vision"]:
                 messages.append(label + "未通过本地识图检查。")
         return dict(revision=revision, pools=pools, form=form, suggested=suggestions,
@@ -226,7 +228,9 @@ class ModelCenter:
             seed = active["form"] if active else plan.suggest(native, pools, options)
             if "template_base" in payload:
                 base = plan.validate_form(payload["template_base"])
-                templates = plan.templates(base, pools, native, draft=True)
+                # Preserve edited drafts. An untouched local plan follows the command preset.
+                restore = (active or {}).get("preferred_main") or native.get(plan.PRIMARY)
+                templates = plan.templates(base, pools, native, restore if base == seed else "", draft=True)
             else:
                 templates = self._templates(seed, pools, native)
             template = next((t for t in templates if payload.get("template") == t["id"]), None)

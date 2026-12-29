@@ -245,11 +245,13 @@ def excluded(service: Any, pid: str, operation: str, now: float) -> set[str]:
         return set()
     theme = {"life_cook", "life_enjoy"} if operation in {"life_cook", "life_enjoy"} else {operation}
     rows = service.store.fetchall(
-        "SELECT o.umo,json_extract(c.decision_json,'$.life_operation') AS op "
-        "FROM autonomy_outcomes o JOIN autonomy_cycles c USING(cycle_id) "
-        "WHERE c.persona_id=? AND c.mode='live' AND c.action='speak' AND json_valid(c.decision_json) "
-        "AND o.outcome='negative' AND o.outcome_at>=?",
-        (pid, now - 30 * 86400),
+        "SELECT o.umo,coalesce(json_extract(o.detail_json,'$.life_operation'),"
+        "json_extract(c.decision_json,'$.life_operation')) AS op "
+        "FROM autonomy_outcomes o LEFT JOIN autonomy_cycles c USING(cycle_id) "
+        "WHERE o.outcome='negative' AND o.outcome_at>=? AND json_valid(o.detail_json) "
+        "AND ((c.cycle_id IS NULL AND json_extract(o.detail_json,'$.persona_id')=?) "
+        "OR (c.persona_id=? AND c.umo=o.umo AND c.mode='live' AND c.action='speak' AND json_valid(c.decision_json)))",
+        (now - 30 * 86400, pid, pid),
     )
     return {row["umo"] for row in rows if row["op"] in theme}
 

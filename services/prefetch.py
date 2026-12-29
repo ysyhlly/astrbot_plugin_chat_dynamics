@@ -15,6 +15,7 @@ from ..defaults import (
     DEFAULT_TIERED_CONTEXT_BUDGET_ENABLED,
 )
 from ..sdk import ReplyContext
+from ..sdk.member_preferences import excluded_users
 from . import conversation
 from . import delivery_control as dc
 from . import image_context as img_ctx
@@ -22,6 +23,59 @@ from . import latency_trace as lt
 from . import tool_profiles as tp
 
 logger = logging.getLogger("chat_dynamics.prefetch")
+
+_HISTORY_BLOCKS = ("[shared_moment]", "[past_exchange]", "[followup_cue]")
+
+
+_MEMORY_BLOCKS = (*_HISTORY_BLOCKS, "[memory]", "[member_impression]", "[learning]", "[expression_feedback]")
+
+
+async def validate_memory(ctx: ReplyContext) -> bool:
+    """Guard all evidence-derived blocks independently of optional continuity hints."""
+    guard = getattr(ctx, "memory_valid", None)
+    if guard is None:
+        return True
+    try:
+        if await asyncio.to_thread(guard):
+            return True
+    except Exception as exc:
+        logger.warning("Memory source validation unavailable (%s)", type(exc).__name__)
+    ctx.system_blocks[:] = [b for b in ctx.system_blocks if not b.startswith(_MEMORY_BLOCKS)]
+    for key in ("memory_hits", "memory_injected_ids", "injected_memory_ids", "_memory_sources",
+                "feedback_injected_case_ids", "feedback_injected_lesson_ids", "conversation_trace",
+                "shared_moment_event_id", "shared_moment_evidence_ids", "followup_cue_id", "_rl_rollout",
+                "comfort_history", "_address_pending"):
+        ctx.extra.pop(key, None)
+    ctx.extra["no_learning"] = True
+    ctx.memory_valid = ctx.prefetch_valid = None
+    return False
+
+
+async def validate_continuity(ctx: ReplyContext, hub: Any, *, quiet: bool) -> None:
+    """Drop revoked history and its delivery attribution together after any budget wait."""
+    extra = ctx.extra
+    if not await validate_memory(ctx):
+        return
+    check, ctx.prefetch_valid = ctx.prefetch_valid, None
+    if not (extra.get("shared_moment_evidence_ids") or extra.get("followup_cue_id")
+            or any(block.startswith(_HISTORY_BLOCKS) for block in ctx.system_blocks)):
+        return
+    route = extra.get("routing") or {}
+    targets = route.get("addressee_ids") or []
+    owners = {ctx.sender_id, *extra.get("_memory_sources", [])}
+    blocked = (quiet or extra.get("no_learning") or extra.get("multi_speaker_ambient")
+               or (extra.get("decision") or {}).get("action") in {"close", "ignore"}
+               or (targets and (not route.get("bot_is_addressee") or len(targets) > 1))
+               or not owners.isdisjoint(excluded_users(ctx.umo, hub=hub)))
+    if not blocked:
+        try:
+            if not check or await asyncio.to_thread(check):
+                return
+        except Exception:
+            logger.warning("Conversation source check failed, dropping optional history", exc_info=True)
+    ctx.system_blocks[:] = [block for block in ctx.system_blocks if not block.startswith(_HISTORY_BLOCKS)]
+    for key in ("followup_cue_id", "shared_moment_event_id", "shared_moment_evidence_ids"):
+        extra.pop(key, None)
 
 
 def _prepare_context(ctx: ReplyContext, dag: Any, msg_id: str, routing: Any, image_store: Any, runtime_tuning: dict[str, Any]) -> None:
@@ -144,11 +198,17 @@ async def resolve_reply_context(
                 if cancelled:
                     return True, None
                 ctx = prefetched_ctx
-                check = getattr(ctx, "prefetch_valid", None)
-                if check is not None:
-                    ctx.prefetch_valid = None
-                    if not await asyncio.to_thread(check):
+                if (ctx.umo, ctx.group_id, ctx.persona_id, ctx.sender_id, ctx.trigger_text) != (
+                    umo, group_id, persona_id, target_uid, target_text
+                ) or bool(ctx.extra.get("multi_speaker_ambient")) != multi_speaker_ambient:
+                    ctx = None
+                else:
+                    # Guards must see the resolved recipient, not the preliminary graph route.
+                    ctx.extra.update(decision=decision.to_dict(), routing=routing.to_dict(), context_tier=final_tier)
+                    if ctx.prefetch_valid and not await asyncio.to_thread(ctx.prefetch_valid):
                         ctx = None
+                    elif not (ctx.extra.get("shared_moment_evidence_ids") or ctx.extra.get("followup_cue_id")):
+                        ctx.prefetch_valid = None
                 trace.prefetch_hit = ctx is not None
                 trace.reply_ctx_plugins = dict(prefetch.hook_timings)
                 trace.reply_ctx_timeouts = list(prefetch.timed_out_plugins)
@@ -161,9 +221,6 @@ async def resolve_reply_context(
             await prefetch.cancel()
 
     if ctx is not None:
-        ctx.extra["decision"] = decision.to_dict()
-        ctx.extra["routing"] = routing.to_dict()
-        ctx.extra["context_tier"] = final_tier
         if tool_profile:
             ctx.extra["tool_profile"] = tool_profile
         ctx.extra.pop("speculative_prefetch", None)

@@ -200,16 +200,24 @@ class SlotRegistry:
             }
         return active
 
+    async def _invoke_current(self, candidate, args, kwargs, limit, *, adapter=None, builtin=False):
+        # Validate in the worker (or scheduled coroutine), after any waiting for capacity.
+        def start():
+            if not self._current(candidate.slot_id, candidate.provider_id, candidate):
+                raise LookupError("Provider was unloaded.")
+            if adapter is not None:
+                return adapter(candidate.handler)
+            return candidate.handler(*args, **kwargs)
+
+        async def run_async():
+            return await start()
+
+        callback = run_async if is_async_callback(candidate.handler) else start
+        return await _call(callback, (), {}, limit, builtin=builtin)
+
     async def invoke_selected(self, candidate: SlotCandidate, invoke: Any) -> Any:
         """Use the same timeout for custom decision and pacing adapters as direct calls."""
-        if not self._current(candidate.slot_id, candidate.provider_id, candidate):
-            raise LookupError("Provider was unloaded.")
-        if is_async_callback(candidate.handler):
-            async def run() -> Any:
-                return await invoke(candidate.handler)
-
-            return await _call(run, (), {}, self._timeout)
-        return await _call(invoke, (candidate.handler,), {}, self._timeout)
+        return await self._invoke_current(candidate, (), {}, self._timeout, adapter=invoke)
 
     async def invoke(self, slot_id: str, *args: Any, timeout: float | None = None, **kwargs: Any) -> Any:
         if self._spec(slot_id).mode != "single":
@@ -218,7 +226,7 @@ class SlotRegistry:
         if pid != BUILTIN_PROVIDER_ID and pid in cands and not self.is_circuit_open(slot_id, pid):
             cand = cands[pid]
             try:
-                res = await _call(cand.handler, args, kwargs, limit)
+                res = await self._invoke_current(cand, args, kwargs, limit)
                 self.record_success(slot_id, pid, candidate=cand)
                 return res
             except Exception as exc:
@@ -226,7 +234,7 @@ class SlotRegistry:
                 logger.warning("Slot '%s' provider '%s' failed (%s); falling back to builtin.", slot_id, pid, exc)
         if (builtin := cands.get(BUILTIN_PROVIDER_ID)) is None:
             raise LookupError(f"No '{BUILTIN_PROVIDER_ID}' provider registered for slot '{slot_id}'.")
-        return await _call(builtin.handler, args, kwargs, limit, builtin=True)
+        return await self._invoke_current(builtin, args, kwargs, limit, builtin=True)
 
     async def invoke_all(self, slot_id: str, *args: Any, timeout: float | None = None, **kwargs: Any) -> dict[str, Any]:
         if self._spec(slot_id).mode != "multi":
@@ -237,7 +245,7 @@ class SlotRegistry:
             if cands.get(cand.provider_id) is not cand:
                 continue
             try:
-                out[cand.provider_id] = await _call(cand.handler, args, kwargs, limit)
+                out[cand.provider_id] = await self._invoke_current(cand, args, kwargs, limit)
                 self.record_success(slot_id, cand.provider_id, candidate=cand)
             except Exception as exc:
                 self.record_failure(slot_id, cand.provider_id, exc, candidate=cand)

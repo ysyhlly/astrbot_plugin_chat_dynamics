@@ -11,8 +11,9 @@ from ..sdk import model_profiles as profiles
 from . import astra_vision, embedding_route, group_video, reply_route, service_identity, vision_route
 from . import group_interaction as gi
 from . import host_providers as hp
+from .budget import BudgetBusyError
 from .graph_support import compress_topic_documents, distinct_topic_match, topic_count
-from .image_intent import history_image_limit
+from .image_intent import history_image_limit, images_disabled
 from .local_tasks import JSON_TASKS, local_endpoint, status_note, structured
 from .provider_failure import auth_failure
 from .vision_route import image_support, native_call
@@ -69,6 +70,9 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: An
         bind_host_budget_locality(context, budget)
         if getattr(llm, "_budget", None) is None and callable(bind := getattr(llm, "bind_budget", None)):
             bind(budget)
+    bound_budget = getattr(llm, "_budget", None) or budget
+    if callable(bind_fallback := getattr(bound_budget, "bind_reply_fallback", None)):
+        bind_fallback(lambda pid, umo: hp.available_reply_fallback(context, bound_budget, pid, umo))
 
     def _select_provider(pid: str, previous_error: BaseException | None = None) -> None:
         if not pid:
@@ -100,6 +104,12 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: An
                 return
             reply_route.check()
             current = get_tuning() if callable(get_tuning) else {}
+            if image_urls and images_disabled(current):
+                raise reply_route.StaleRoute("Image reading disabled")
+            if _kw.get("pin_reply_provider") and (current.get("media_privacy_strict") or (
+                _kw.get("media_evidence") and (images_disabled(current) or current.get("media_input_mode", "host") != "host")
+            )):
+                raise reply_route.StaleRoute("Media evidence authorization changed")
             if (captured.get("chat_generation") != getattr(llm, "chat_generation", None)
                     or policy != (bool(current.get("_models_local_text")), bool(current.get("core_local_text")))):
                 raise reply_route.StaleRoute("Chat route changed before dispatch")
@@ -113,6 +123,14 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: An
             _select_provider(pid, previous_error)
 
         check_route()
+        original = _kw.get("_reply_primary")
+        active_budget = getattr(llm, "_budget", None) or budget
+        if original:
+            # The SDK semaphore may have delayed this request through a model plan change.
+            if (not captured.get("core_text") or not active_budget
+                    or active_budget.reply_fallback(original, umo) != primary):
+                raise reply_route.StaleRoute("Reply fallback changed during admission")
+            logger.info("Host chat using configured fallback '%s' during circuit cooldown.", primary)
         center_local = policy[0] and managed
         if center_local:
             local_endpoint(hp._find_provider_instance(context, primary), provider_id=primary,
@@ -132,11 +150,12 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: An
             resp, packed = await status_note(context, prompt, system, _kw.get("reply_trace"), provider_id=primary)
             llm.capture_raw_response(resp)
             return packed
-        if image_urls and primary == astra_vision.PROVIDER:
+        image_provider = hp._find_provider_instance(context, primary) if image_urls else None
+        if image_urls and astra_vision.is_astra(primary, image_provider):
             if (captured.get("owner") != "chat_dynamics" or pin_local or _kw.get("local_only")
                     or not _kw.get("require_vision") or provider_id != primary):
                 raise ValueError("Astra images require an authorized reply")
-            provider = hp._find_provider_instance(context, primary)
+            provider = image_provider
 
             def authorize():
                 if hp._find_provider_instance(context, primary) is not provider:
@@ -150,17 +169,18 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: An
             llm.capture_provider_id(primary)
             select_chat(primary)
             try:
-                answer, raw = await astra_vision.request(provider, image_urls, prompt, system, authorize=authorize)
+                answer, raw = await astra_vision.request(provider, image_urls, prompt, system,
+                                                         provider_id=primary, authorize=authorize)
             except Exception as exc:
                 raise RuntimeError(f"Astra vision failed ({type(exc).__name__})") from None
             llm.capture_raw_response(raw)
             return answer
-        if image_urls and (profiles.profile(primary) or _kw.get("local_only") or tuning.get("vision_provider") or _kw.get("require_vision") or umo.startswith("夏目安安:")):
+        if image_urls and (profiles.profile(primary) or _kw.get("local_only") or tuning.get("vision_provider") or _kw.get("require_vision")):
             if not profiles.supports(primary, "vision") or tuning.get("vision_provider", primary) != primary:
                 raise ValueError("Vision route must be local")
             if tuning.get("media_privacy_strict") or tuning.get("media_understand_reply_enabled") is False:
                 raise ValueError("Vision is disabled")
-            provider = hp._find_provider_instance(context, primary)
+            provider = image_provider
             local_endpoint(provider, vision=True, provider_id=primary)
             select_chat(primary)
             try:
@@ -200,23 +220,40 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: An
                 raise ValueError("Missing local provider")
             local_endpoint(hp._find_provider_instance(context, primary), provider_id=primary)
             chain = [primary]
+        elif _kw.get("pin_reply_provider"):
+            astra_vision.binding(hp._find_provider_instance(context, provider_id), provider_id, capability="text")
+            chain = [provider_id]
         elif pin_local or (primary == profiles.DEFAULT_ID and mode):
             chain = [primary]
         else:
-            chain = await hp.resolve_chat_provider_chain(context, umo, primary) or [""]
+            chain = await hp.resolve_chat_provider_chain(context, umo, original or primary) or [""]
+            if original:
+                if primary not in chain:
+                    raise reply_route.StaleRoute("Selected fallback unavailable")
+                chain = chain[chain.index(primary):]
         if image_urls:
             # Even legacy providers cannot forward an image to a different model on failure.
             chain = chain[:1]
             if image_support(hp._find_provider_instance(context, chain[0])) is False:
                 raise RuntimeError("Provider does not support images")
         last_exc: BaseException | None = None
+        may_skip = getattr(active_budget, "may_skip_circuit", None)
         for idx, cand in enumerate(chain):
+            await reply_route.validate_prompt()
             check_route()
+            try:
+                select_chat(cand, last_exc)
+            except BudgetBusyError as exc:
+                if (not captured.get("core_text") or exc.reason not in {"circuit_open", "probe_busy"} or not callable(may_skip)
+                        or not may_skip(cand) or idx == len(chain) - 1):
+                    raise
+                # select_provider has already charged the previous failed attempt.
+                last_exc = None
+                continue
             if isinstance(trace := _kw.get("reply_trace"), dict):
                 trace["provider_id"] = cand
             if idx:
                 logger.info("Host chat falling back to provider '%s'.", cand)
-            select_chat(cand, last_exc)
             if callable(cap_pid := getattr(llm, "capture_provider_id", None)):
                 cap_pid(cand)
             gen_kwargs: dict[str, Any] = {"chat_provider_id": cand, "prompt": prompt, "system_prompt": system}
@@ -245,6 +282,7 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: An
                 if image_urls and "image_urls" in gen_kwargs and _is_image_bad_request(exc):
                     logger.warning("Host llm_generate rejected image payload (%s); retrying text-only.", exc)
                     gen_kwargs.pop("image_urls", None)
+                    await reply_route.validate_prompt()
                     check_route()
                     try:
                         resp = await gen(**gen_kwargs)

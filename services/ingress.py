@@ -17,6 +17,7 @@ from .group_affairs import handle_affairs, tick_affairs
 from .group_affairs_input import direct
 from .group_affairs_rules import normalize as normalize_affairs
 from .handbook import handle_handbook
+from .outreach_identity import current_account
 
 logger = logging.getLogger(__name__)
 _LABELS = {"记忆": "remember", "群史": "chronicle", "主动": "proactive", "游戏通知": "steam", "简短": "brief"}
@@ -45,6 +46,7 @@ def bind(plugin: Any) -> None:
         return (await ha.resolve_persona(plugin.context, umo))[0] or "default"
 
     plugin.scheduler.affairs_persona = persona
+    plugin.scheduler.outreach_account = lambda umo, known: current_account(plugin.context, umo, known)
     plugin.scheduler.member_controls = MemberControls(plugin.handle, plugin.store)
 
 
@@ -52,7 +54,7 @@ def _clean(text):
     return text.strip().rstrip("！!。？? ").removeprefix("请").strip()
 
 
-async def preferences(scheduler, umo: str, user: str, arg: str) -> str:
+async def preferences(scheduler, umo: str, user: str, arg: str, message_id: str = "") -> str:
     if not user or not umo:
         return "无法确认当前身份或会话，偏好未更改。"
     source = scheduler.member_controls
@@ -69,7 +71,8 @@ async def preferences(scheduler, umo: str, user: str, arg: str) -> str:
     if change:
         key, state = change
         try:
-            await asyncio.to_thread(source.update, umo, user, {key: state})
+            if not await asyncio.to_thread(source.apply_message, umo, user, message_id, {key: state}):
+                return ""
         except ValueError as exc:
             return str(exc)
         label = next(k for k, v in _LABELS.items() if v == key)
@@ -103,7 +106,8 @@ async def command(plugin, event, name):
     if name == "群间偏好":
         if not direct(event, arg, True, (), name):
             return "请单独发一条本人的文字指令。"
-        return await preferences(scheduler, umo, user, arg)
+        fields = ha.extract_event_fields(event, bot_id=str(getattr(event, "get_self_id", lambda: "")()), is_private=not gid)
+        return await preferences(scheduler, umo, user, arg, fields["msg_id"])
     if not gid:
         return f"请在原群里使用 /{name}。"
     if name == "群资料":
@@ -138,7 +142,7 @@ async def direct_input(plugin, event, text, fields, user, bot, umo, private):
     elif key in _REQUESTS or key in _VIEW:
         if not direct(event, query, False, plugin.scheduler.config.bot_names, "群间偏好"):
             return False
-        response = await preferences(plugin.scheduler, umo, user, key)
+        response = await preferences(plugin.scheduler, umo, user, key, fields.get("msg_id", ""))
     else:
         response = await handle_affairs(plugin.scheduler, event, query)
     ha.suppress_native_llm(event, allow_stop_fallback=False)
@@ -158,7 +162,6 @@ async def idle_tick(scheduler):
 
 
 async def ingest(self: Any, event: Any) -> None:
-    ha.protect_host_event(event, self.scheduler.runtime_tuning)
     self._waiting_for_host = False
     self._start_idle_pump()
     is_stopped_fn = getattr(event, "is_stopped", None)
@@ -199,6 +202,7 @@ async def ingest(self: Any, event: Any) -> None:
         return
     shadow = shadow or self.scheduler.is_shadow_mode_for(group_id, umo=umo)
     if not shadow:
+        ha.protect_host_event(event, self.scheduler.runtime_tuning)
         ha.suppress_native_llm(event, allow_stop_fallback=is_private or bool(bot_id and bot_id in fields["mentioned_users"]))
     raw_name = event.get_sender_name() if callable(getattr(event, "get_sender_name", None)) else ""
     sender_name = str(raw_name or user_id).strip()
@@ -210,6 +214,6 @@ async def ingest(self: Any, event: Any) -> None:
     await self.scheduler.ingest_message(
         umo=umo, group_id=group_id, user_id=user_id, sender_name=sender_name, text=text,
         msg_id=fields["msg_id"], reply_to_id=fields["reply_to_id"], mentioned_users=fields["mentioned_users"],
-        persona_id=persona_id, persona_prompt=persona_prompt, bot_id=bot_id, is_private=is_private, event=event,
+        persona_id=persona_id, persona_prompt=persona_prompt if persona_id is not None else None, bot_id=bot_id, is_private=is_private, event=event,
         dispatch_async=True, metadata=meta or None, observe_only=shadow, session_generation=generation,
     )

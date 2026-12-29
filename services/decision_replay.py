@@ -12,8 +12,10 @@ from .. import scope
 from ..defaults import (
     DEFAULT_BASE_THINKING_DELAY,
     DEFAULT_CHARS_PER_SECOND,
+    DEFAULT_DEBOUNCE_MAX_CAP,
     DEFAULT_DEBOUNCE_SECONDS,
     DEFAULT_DIRECT_TAIL_SECONDS,
+    DEFAULT_EXTENDED_COOLDOWN,
     DEFAULT_INTER_BURST_INTERVAL,
     DEFAULT_MAX_FRAGMENT_CHARS,
     DEFAULT_MAX_REPLY_FRAGMENTS,
@@ -30,9 +32,10 @@ from ..sdk.config_schema import _coerce_bool
 from ..store.participation_archive import read_archive
 from ..store.session_store import ALLOWED_DECISION_LABELS
 from . import snapshot_privacy as privacy
+from .debounce import DebounceBuffer, match_bot_call
 from .decider import private_boundary_decision
 from .graph_review import review_state
-from .pacer import BuiltinPacer, StyleShaper
+from .pacer import BuiltinPacer, StyleShaper, reply_rhythm
 from .replay_routing import bot_identity, normalize_anchors, override_anchors, replay_direction
 
 if TYPE_CHECKING:
@@ -169,6 +172,7 @@ def capture_decision_snapshot(
     *,
     action_override: str = "",
     force: bool = False,
+    shadow: bool = False,
 ) -> int:
     """Persist a decision snapshot if eligible; returns new `decision_id` or 0 if skipped."""
     if not force and not should_capture_snapshot(dec_input, decision, action_override=action_override):
@@ -178,6 +182,7 @@ def capture_decision_snapshot(
     blocked = excluded_users(dec_input.umo, hub=getattr(scheduler, "hub", None))
     participants = {dec_input.user_id, str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "")}
     if blocked:
+        participants.update(meta.get("speaker_ids") or ())
         participants.update(str(r.get("user_id", "")) for r in dec_input.recent_history or [] if isinstance(r, dict))
         if participants & blocked:
             return 0
@@ -185,7 +190,15 @@ def capture_decision_snapshot(
     dec_dict = decision.to_dict()
     dec_dict["routing"] = dec_input.routing.to_dict()
     if dec_input.group_id and not dec_input.is_private:
+        if shadow:
+            dec_dict["delivery_status"] = "shadow"
+        elif decision.should_reply and not action_override:
+            dec_dict["delivery_status"] = "pending"
+        else:
+            dec_dict["delivery_status"] = "silent"
         dec_dict["graph"] = {**dec_input.routing.trace, "version": 1, "persona_id": dec_input.persona_id}
+        if meta.get("speaker_ids"):
+            dec_dict["graph"]["speaker_ids"] = meta["speaker_ids"]
         sess = getattr(scheduler, "_sessions", {}).get(dec_input.umo)
         if bot_id := getattr(sess, "bot_id", ""):
             dec_dict["graph"]["bot_id"] = bot_id
@@ -285,11 +298,16 @@ async def _evaluate_side(
     dec_dict = decision.to_dict()
 
     is_direct_tail = explicit_mention or explicit_reply_to_bot or routing.vocative_mention or is_private
-    debounce_s = (
-        float(cfg_map.get("direct_tail_seconds", DEFAULT_DIRECT_TAIL_SECONDS))
-        if is_direct_tail
-        else float(cfg_map.get("debounce_seconds", DEFAULT_DEBOUNCE_SECONDS))
-    )
+    base = float(cfg_map.get("_base_debounce", cfg_map.get("debounce_seconds", DEFAULT_DEBOUNCE_SECONDS)))
+    extended = float(cfg_map.get("debounce_extended_cooldown", DEFAULT_EXTENDED_COOLDOWN))
+    buffer = DebounceBuffer(base_cooldown=base, extended_cooldown=extended if extended > base else base + 1.5,
+                            direct_tail_seconds=float(cfg_map.get("direct_tail_seconds", DEFAULT_DIRECT_TAIL_SECONDS)),
+                            max_cap=float(cfg_map.get("debounce_max_cap", DEFAULT_DEBOUNCE_MAX_CAP)))
+    call = match_bot_call(text, bot_names) if routing.vocative_mention else ""
+    clause = buffer.addressed_clause(text, call, explicit_mention)
+    incomplete = buffer.detector.is_incomplete(text) or (is_direct_tail and buffer.detector.is_incomplete(clause))
+    debounce_s = buffer.planned_wait(text, direct=is_direct_tail, incomplete=incomplete, bot_call=call, clause=clause,
+                                    base_cooldown=cfg_map.get("debounce_seconds"))
     debounce_ms = int(round(max(0.0, debounce_s) * 1000))
     cps = max(1.0, float(cfg_map.get("chars_per_second", DEFAULT_CHARS_PER_SECOND)))
     max_frags = max(1, min(10, int(cfg_map.get("max_fragments", DEFAULT_MAX_REPLY_FRAGMENTS))))
@@ -314,6 +332,8 @@ async def _evaluate_side(
             mpm=tm.mpm,
             target_length=decision.length,
             is_private=is_private,
+            delay_scale=decision.delay_scale,
+            rhythm=reply_rhythm(inp, decision) if cfg_map.get("pace_align_enabled", True) else None,
         )
         for seg in plan.segments:
             delay_ms = int(round(seg.delay_seconds * 1000))
@@ -441,10 +461,14 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
     ).strip()
     group_id, is_private = _replay_scope(scheduler, umo, sess)
     current_cfg = load_full_core_config(scheduler)
+    base_debounce = current_cfg["debounce_seconds"]
     if not is_private and group_id:
         current_cfg.update(scope.profile(scheduler.get_group_profiles(), group_id, umo)[0])
     draft_patch = payload.get("draft_config") if isinstance(payload.get("draft_config"), dict) else {}
     draft_cfg = get_config_schema_manager().merge_patch(current_cfg, draft_patch)
+    current_cfg["_base_debounce"] = base_debounce
+    if "debounce_seconds" not in draft_patch:
+        draft_cfg["_base_debounce"] = base_debounce
 
     overrides = _extract_counterfactual_overrides(payload)
     draft_mode = _parse_vibe_mode(overrides.get("override_vibe_mode", ""), mode)

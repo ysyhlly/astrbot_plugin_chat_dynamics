@@ -6,8 +6,11 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, contextmanager
 from typing import Any
+
+import httpx
 
 from ..defaults import (
     ACTION_GOALS_ZH,
@@ -26,6 +29,7 @@ from ..defaults import (
 )
 from ..models import DecisionInput, ParticipationDecision
 from ..sdk import LLMGateway
+from .budget import AgentBudgetScheduler, BudgetBusyError
 from .debounce import IncompletenessDetector
 from .decision_codec import (
     build_decision_questions,
@@ -167,6 +171,9 @@ class BuiltinParticipationDecider:
         self.calibrated_ambient_sensible_floor = max(0.05, min(0.95, float(calibrated_ambient_sensible_floor)))
         self.calibrated_ambient_quote_penalty = max(0.0, min(0.30, float(calibrated_ambient_quote_penalty)))
         self._jev_evaluator = jev_evaluator
+        # Only use the circuit, never the gateway's admission queue or its shared provider state.
+        # Each replay gets a fresh decider, independent of live availability.
+        self._jev_circuit = AgentBudgetScheduler(circuit_threshold=2, circuit_base_cooldown=30, circuit_max_cooldown=120)
         self._closure_jev_evaluator: Callable[[str], Awaitable[bool]] | None = None
 
     def configure(
@@ -356,11 +363,7 @@ class BuiltinParticipationDecider:
         backend = "builtin:jev"
         try:
             if self.backend == "jev" and self._jev_evaluator is not None:
-                umo_tok = CURRENT_DECISION_UMO.set(inp.umo)
-                try:
-                    raw_ans = await asyncio.wait_for(self._jev_evaluator(state or {"status": "check"}, questions), timeout=self.timeout)
-                finally:
-                    CURRENT_DECISION_UMO.reset(umo_tok)
+                raw_ans = await self._evaluate_jev(inp.umo, state, questions)
                 if isinstance(raw_ans, dict):
                     validated = parse_decision_answers(json.dumps({"answers": raw_ans}, ensure_ascii=False), questions)
             elif self.backend == "llm":
@@ -410,14 +413,71 @@ class BuiltinParticipationDecider:
                 eff_conf = max(0.30, min(0.95, eff_conf + c_delta))
         return eff_prob, eff_conf
 
+    @contextmanager
+    def _jev_transport(self, provider_id: str) -> Iterator[None]:
+        """Only transient transport failures should trip Jev's circuit."""
+        try:
+            with self._jev_circuit.provider_circuit(provider_id):
+                try:
+                    yield
+                    return
+                except (BudgetBusyError, asyncio.TimeoutError, TimeoutError, ConnectionError,
+                        httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                    raise
+                except Exception as exc:
+                    # A rejected request or malformed answer breaks the transport failure streak.
+                    error = exc
+        except BudgetBusyError as exc:
+            logger.debug("Jev skipped for %s (%s), using local decision", provider_id, exc)
+            raise
+        except Exception:
+            if self._jev_circuit.is_circuit_open(provider_id):
+                status = self._jev_circuit.snapshot()["open_circuits"].get(provider_id, {})
+                logger.warning("Jev backoff for %s after %s failures, next probe in %ss",
+                               provider_id, status.get("failures"), status.get("remaining_seconds"))
+            raise
+        raise error
+
+    async def _invoke_jev(self, provider_id: str, request: Callable[[], Awaitable[Any]], sem: Any = None) -> Any:
+        dispatched = False
+
+        async def admitted() -> Any:
+            nonlocal dispatched
+            if sem is not None:
+                await slots.enter_async_context(sem)
+                # A different room may have opened the circuit while this call was queued.
+                self._jev_circuit.select_provider(provider_id)
+            dispatched = True
+            return await request()
+
+        # Settle the circuit before releasing the HTTP slot, including on Python 3.10
+        # where wait_for runs the request in a child task. Cancellation releases a probe.
+        async with AsyncExitStack() as slots:
+            with self._jev_transport(provider_id):
+                try:
+                    return await asyncio.wait_for(admitted(), timeout=self.timeout)
+                except (asyncio.TimeoutError, TimeoutError) as exc:
+                    if not dispatched:
+                        raise BudgetBusyError("Jev provider queue timeout", reason="queue_timeout") from exc
+                    raise
+
+    async def _evaluate_jev(self, umo: str, state: dict[str, Any], questions: dict[str, Any]) -> Any:
+        evaluator = self._jev_evaluator
+        assert evaluator is not None
+        safe_state = state or {"status": "check"}
+        token = CURRENT_DECISION_UMO.set(umo)
+        try:
+            if isinstance(evaluator, HostJevEvaluator):
+                return await evaluator(safe_state, questions, invoke=self._invoke_jev)
+            return await self._invoke_jev(self.decision_provider or "custom", lambda: evaluator(safe_state, questions))
+        finally:
+            CURRENT_DECISION_UMO.reset(token)
+
     async def _run_jev(
         self, state: dict[str, Any], questions: dict[str, dict[str, Any]], inp: DecisionInput
     ) -> ParticipationDecision | None:
-        assert self._jev_evaluator is not None
-        safe_state = state if state else {"status": "check"}
-        umo_tok = CURRENT_DECISION_UMO.set(inp.umo)
         try:
-            raw_answers = await asyncio.wait_for(self._jev_evaluator(safe_state, questions), timeout=self.timeout)
+            raw_answers = await self._evaluate_jev(inp.umo, state, questions)
             if not isinstance(raw_answers, dict):
                 return None
             validated = parse_decision_answers(json.dumps({"answers": raw_answers}, ensure_ascii=False), questions)
@@ -431,11 +491,12 @@ class BuiltinParticipationDecider:
             )
         except asyncio.CancelledError:
             raise
+        except BudgetBusyError as exc:
+            reason = "jev_backoff" if exc.reason in {"circuit_open", "probe_busy"} else "jev_busy"
+            return self._heuristic_fallback(inp, failure_reason=reason)
         except Exception as exc:
             logger.warning("Jev decider failed (%s: %s); falling back conservatively.", type(exc).__name__, sanitize_error_detail(exc))
             return None
-        finally:
-            CURRENT_DECISION_UMO.reset(umo_tok)
 
     async def _run_llm(
         self, state: dict[str, Any], questions: dict[str, dict[str, Any]], inp: DecisionInput, *, provider_id: str | None = None

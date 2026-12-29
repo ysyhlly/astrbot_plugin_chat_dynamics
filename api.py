@@ -435,16 +435,27 @@ class CoreWebHost:
                             and session.umo == umo and self.scheduler._segment_sender is not None)
 
             guard["before_segment"] = group_current
-        res = await self.scheduler.send_proactive_outreach(
-            umo=umo,
-            text=str(payload.get("text") or ""),
-            group_id=str(payload.get("group_id") or ""),
-            persona_id=str(payload.get("persona_id") or ""),
-            reason=str(payload.get("reason") or "manual_outreach"),
-            attachments=attachments,
-            **guard,
-        )
-        self.record_audit("admin", "core", "outreach_dispatch", {"umo": umo, "sent": res["sent"], "reason": res["reason"]})
+        reason = str(payload.get("reason") or "manual_outreach")
+        audit = {"umo": umo}
+        if reason.startswith("world_highlight:") and payload.get("business_id"):
+            audit["business_id"] = str(payload["business_id"])[:128]
+            guard["metadata"] = {"business_id": audit["business_id"]}
+        from .services.platform_send import DeliveryUncertain
+
+        try:
+            res = await self.scheduler.send_proactive_outreach(
+                umo=umo,
+                text=str(payload.get("text") or ""),
+                group_id=str(payload.get("group_id") or ""),
+                persona_id=str(payload.get("persona_id") or ""),
+                reason=reason,
+                attachments=attachments,
+                **guard,
+            )
+        except DeliveryUncertain:
+            self.record_audit("admin", "core", "outreach_dispatch", {**audit, "sent": None, "reason": "uncertain"})
+            raise
+        self.record_audit("admin", "core", "outreach_dispatch", {**audit, "sent": res["sent"], "reason": res["reason"]})
         return res
 
     def get_config(self, **_kwargs: Any) -> dict[str, Any]:
@@ -454,7 +465,7 @@ class CoreWebHost:
             **mgr.to_api_payload(full_cfg),
             "schema": load_conf_schema(),
             "group_profiles": load_group_profiles(self.scheduler),
-            "warnings": compute_config_warnings(self.scheduler.config),
+            "warnings": compute_config_warnings(self.scheduler.config, full_cfg),
         }
 
     def post_config(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
@@ -467,7 +478,7 @@ class CoreWebHost:
         mgr = get_config_schema_manager()
         return {
             **mgr.to_api_payload(updated),
-            "warnings": compute_config_warnings(self.scheduler.config),
+            "warnings": compute_config_warnings(self.scheduler.config, updated),
         }
 
     def post_config_reset(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:

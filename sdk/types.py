@@ -88,6 +88,7 @@ class ReplyContext:
 
     # Local-only prefetch guard. It must never enter persisted reply metadata.
     prefetch_valid: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    memory_valid: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
     def add_block(self, tag: str, content: str) -> None:
         if text := content.strip():

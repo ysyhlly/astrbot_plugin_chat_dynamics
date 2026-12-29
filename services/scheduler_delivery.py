@@ -21,10 +21,12 @@ from ..sdk.project_progress import grounded_progress
 from . import comfort, conversation, snapshot_intent
 from . import delivery_control as dc
 from . import group_interaction as gi
+from . import host_providers as hp
 from . import latency_trace as lt
 from . import prefetch as pf
 from . import tool_profiles as tp
 from . import tuning_sync as ts
+from .budget import BudgetBusyError
 from .decider import PRIVATE_BOUNDARY_BACKEND
 from .provider_failure import auth_failure
 from .reply_output import public_text
@@ -111,6 +113,7 @@ async def generate_and_deliver(
         if agentic and not motive and (reply_meta or {}).get("_agency_match") and not gi.STOP.search(target_text):
             motive = "此话题与你已有的兴趣相关。能接才接，别为了提起旧事打断别人。"
         if gi.skip_unmotivated(decision, motive):
+            delivery.silence_reason = "no_public_motive"
             self.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False,
                                        action="ignore", reason="no_public_motive", backend="delivery", confidence=1.0)
             return False
@@ -187,8 +190,8 @@ async def generate_and_deliver(
     if choices["brief"] and not multi_speaker_ambient and not group_close:
         ctx.add_block("member_preference", "对方喜欢简洁回答。先用一两句说明要点，明确要求详细解释时按要求展开。")
     excluded = excluded_users(umo, hub=self.hub)
-    if excluded and (target_uid in excluded or any(str(r.get("user_id", "")) in excluded
-                                                  for r in ctx.history if isinstance(r, dict))):
+    if excluded and (target_uid in excluded or not excluded.isdisjoint(ctx.extra.get("speaker_ids", ()))
+                     or any(str(r.get("user_id", "")) in excluded for r in ctx.history if isinstance(r, dict))):
         ctx.extra["no_learning"] = True
     budget_enter, gen_enter = time.monotonic(), []
 
@@ -198,12 +201,17 @@ async def generate_and_deliver(
         gen_enter.append(time.monotonic())
         if ctx.extra.get("_local_catchup"):
             return "请用 /补课 查看本群可见记录。"
+        await pf.validate_continuity(ctx, self.hub, quiet=quiet)
+        if not eligible():
+            return ""
         return await self._reply_generator(ctx, decision)  # type: ignore[misc]
 
     with self.hub.open_turn_staging(umo, ctx.extra) as staged_turn, bind_snapshot(staged_turn, target_uid, persona_id):
         try:
+            primary = self.resolve_reply_provider_id(is_private=sess.is_private) or "host_default"
+            admission = hp.text_reply_fallback(self.budget, ctx, primary) or primary
             cancelled, draft_text = await dc.await_cancellable(
-                self.budget.run("reply", _timed_gen, provider_id=self.resolve_reply_provider_id(is_private=sess.is_private) or "host_default", acquire_timeout=45.0),
+                self.budget.run("reply", _timed_gen, provider_id=admission, acquire_timeout=45.0),
                 cancel_ev,
             )
             if cancelled:
@@ -216,9 +224,15 @@ async def generate_and_deliver(
             if not eligible():
                 return False
             self.latency_tracker.generation_stopped("failed", budget_enter, gen_enter)
-            logger.warning("Reply generation failed for %s: %s", umo, type(exc).__name__)
             failure = auth_failure(exc)
-            reason = f"reply_error:{failure.reason if failure else type(exc).__name__}"
+            code = failure.reason if failure else type(exc).__name__
+            details: dict[str, Any] = {}
+            if isinstance(exc, BudgetBusyError):
+                code = exc.reason
+                details = {"budget_reason": code, "retry_after_seconds": round(exc.retry_after, 2),
+                           "failure_stage": "generation" if gen_enter else "admission"}
+            logger.warning("Reply generation failed for %s: %s", umo, code)
+            reason = f"reply_error:{code}"
             self.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False,
                                        action="generation_failed", reason=reason, backend="delivery",
                                        confidence=1.0, track_activity=False)
@@ -226,11 +240,12 @@ async def generate_and_deliver(
                 self.store.update_decision_snapshot_action(snapshot_id, action="generation_failed", decision_json={
                     **decision.to_dict(), "action": "generation_failed", "reason": reason,
                     "planned_action": decision.action, "planned_reason": decision.reason,
-                    "should_reply": False, "generated": False,
+                    "should_reply": False, "generated": False, **details,
                 })
             if sess.cooldown_until > time.time():
                 return False
-            if (not group_close and (decision.backend == "builtin:direct" or sess.is_private or routing.explicit_reply_to_bot)
+            if (not group_close and target_uid not in (self.runtime_tuning.get("peer_bot_ids") or ())
+                    and (decision.backend == "builtin:direct" or sess.is_private or routing.explicit_reply_to_bot)
                     and self._segment_sender and eligible()):
                 with contextlib.suppress(Exception):
                     await self._segment_sender(umo, group_id, "刚才走神了一下，稍等再叫我～", {"fallback_notice": True})

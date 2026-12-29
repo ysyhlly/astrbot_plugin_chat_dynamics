@@ -62,6 +62,44 @@
     "default": [],
     "hint": "每行填写「平台实例ID:QQ号|公开称呼」，例如 qq01:12345678|小雨。省略称呼时默认叫「主人」。同一实例的多个账号共用首个有效称呼。清空关闭。仅支持 QQ OneBot，不授予管理权限。"
   },
+  "external_memory": {
+    "description": "外部记忆（只读）",
+    "type": "template_list",
+    "default": [],
+    "hint": "留空关闭。群间记忆没有命中时，按完整会话和人格查询一个授权插件。每组会话和人格只添加一条。检索可能调用对方配置的嵌入模型。",
+    "templates": {
+      "memory_recall": {
+        "name": "LivingMemory 或兼容 memory-recall 的插件",
+        "items": {
+          "umo": {
+            "description": "完整会话标识（UMO）",
+            "type": "string",
+            "default": "",
+            "hint": "与授权中的会话一致，例如 qq01:GroupMessage:123456 或 qq01:FriendMessage:123456。"
+          },
+          "persona_id": {
+            "description": "人格 ID",
+            "type": "string",
+            "default": "",
+            "hint": "填写此会话当前使用且获得授权的人格 ID。"
+          },
+          "provider": {
+            "description": "记忆插件 ID",
+            "type": "string",
+            "default": "lxfight/astrbot_plugin_livingmemory",
+            "hint": "填写提供 memory-recall 服务的作者名/插件名。更换插件时请使用对应插件签发的凭证。"
+          },
+          "grant": {
+            "description": "指定会话只读凭证",
+            "type": "string",
+            "secret": true,
+            "default": "",
+            "hint": "LivingMemory 2.17.0 起，在「诊断 → 插件联动与 API」创建「插件 · 指定会话只读」授权。群间合并消息后在后台检索。"
+          }
+        }
+      }
+    }
+  },
   "presence_knob": {
     "description": "群聊分寸档位",
     "type": "string",
@@ -339,7 +377,7 @@
       "local",
       "host"
     ],
-    "hint": "关闭时沿用原有文字和图片流程。本地处理受信附件、视频、转发和卡片。宿主模式还会使用当前会话的语音转写服务，可能向外部服务发送音频。需已允许媒体理解并关闭严格保护。"
+    "hint": "宿主模式可按 QQ 合并转发 ID 读取正文，调用会话的语音转写服务，并将解析后的资料交给所选 Astra 回复模型。使用前请开启「允许理解接话」并关闭「媒体隐私严格档」。仅本地处理时使用已有媒体内容和本地模型。"
   },
   "media_video_vision": {
     "description": "本地视频帧描述",

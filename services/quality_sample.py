@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from ..scope import actual_group, private_key, takeover
+from ..scope import actual_group, memory_access_lists, private_key, takeover
 from ..sdk.member_preferences import excluded_users
 from ..store.session_store import ALLOWED_DECISION_LABELS
 
@@ -19,6 +19,32 @@ _ZONE = timezone(timedelta(hours=8))
 _ERRORS = ("should_have_replied", "should_not_reply", "wrong_target")
 _SPEAK = {"reply", "acknowledge", "clarify", "close"}
 _SILENT = {"ignore", "wait", "ambient_self_skip"}
+_BLOCKED = {"closure_skip", "closure_invalid", "no_public_motive", "ambient_self_skip", "conversation_finished",
+            "unsupported_punctuation_claim", "ambient_delivery_overlap"}
+
+
+def _speaks(action, decision):
+    """None excludes unfinished, simulated and failed turns from both sets of labels."""
+    if "delivery_status" in decision:
+        status = decision["delivery_status"]
+        if status == "silent":
+            return False
+        if status == "sent" and action in _SPEAK:
+            return True
+        return None
+    # Earlier captures recorded the decision only. Respect explicit terminal gates first.
+    reason = str(decision.get("reason") or "")
+    if (reason.startswith("reply_error:") or decision.get("generated") is False
+            or str(decision.get("backend") or "").endswith(":shadow")):
+        return None
+    if reason in _BLOCKED or decision.get("should_reply") is False:
+        return False
+    return action in _SPEAK
+
+
+def _display_action(row):
+    # The existing panel renders action=reply as spoken even if speaks=false.
+    return "ignore" if row["action"] == "reply" and not row["speaks"] else row["action"]
 
 
 def _room(host, umo):
@@ -35,11 +61,6 @@ def _room(host, umo):
     return takeover(host.scheduler.config, gid, False, umo)[0]
 
 
-def _ids(raw):
-    values = raw if isinstance(raw, list) else re.split("[,，;；\n]", str(raw or ""))
-    return {str(v).strip() for v in values if str(v).strip()}
-
-
 async def _visibility(host, rooms):
     if not rooms:
         return {}
@@ -50,8 +71,7 @@ async def _visibility(host, rooms):
     try:
         installed = panel.resolve_route("GET", privacy) or panel.resolve_route("GET", config)
         cfg = (await panel.dispatch("GET", config))["config"] if installed else {}
-        denied = _ids(cfg.get("access_control_disabled_ids"))
-        allowed = _ids(cfg.get("access_control_allowed_ids")) if cfg.get("access_control_whitelist_enabled") else None
+        denied, allowed = memory_access_lists(cfg)
         for umo in rooms:
             hidden = set()
             if installed:
@@ -78,6 +98,13 @@ def _visible(row, policy):
             return False
         members = [row["user_id"], row["reply_to_sender_id"], *mentions, *targets]
         members.extend(h.get("user_id") or h.get("sender_id") for h in history)
+        speakers = (decision.get("graph") or {}).get("speaker_ids", [])
+        if not isinstance(speakers, list):
+            return False
+        # Older merged turns carry display names only. Their contributors cannot be verified.
+        if not speakers and (hidden or denied or allowed is not None) and re.match(r"^\[.*?\]: .*\n\[.*?\]: ", row["trigger_text"], re.S):
+            return False
+        members.extend(speakers)
         if any(v is not None and type(v) not in (str, int) for v in members):
             return False
     except (AttributeError, ValueError, TypeError, RecursionError):
@@ -90,7 +117,9 @@ def _visible(row, policy):
         if uid in hidden or denied & keys or (allowed is not None and not allowed & keys):
             return False
     row["direct"] = bool(row["explicit_mention"] or row["explicit_reply_to_bot"])
-    row["speaks"] = row["action"] in _SPEAK
+    row["speaks"] = _speaks(row["action"], decision)
+    if row["speaks"] is None:
+        return False
     if row["speaks"]:
         other = not row["direct"] and (row["reply_to_sender_id"] or mentions or
                                        (targets and route.get("bot_is_addressee") is False))
@@ -190,14 +219,15 @@ async def quality_sample(host: Any, query: dict | None = None) -> dict:
     show = host.scheduler.runtime_tuning.get("console_show_message_content") is True
     items = []
     for r in sample:
-        item = {k: r[k] for k in ("decision_id", "action", "stratum", "label", "direct", "speaks")}
+        item = {k: r[k] for k in ("decision_id", "stratum", "label", "direct", "speaks")}
+        item["action"] = _display_action(r)
         item["room"] = _rank(day, r["umo"])[:6]
         item["time"] = datetime.fromtimestamp(r["created_at"], _ZONE).strftime("%H:%M")
         if show:
             item["text"] = r["trigger_text"][:240]
         items.append(item)
     return {"date": day, "items": items, "sample": _stats(sample), "population": _stats(pool),
-            "show_content": show, "warning": "分层精选样本有偏，错误率仅针对已人工标注项，不能代表全群。"}
+            "show_content": show, "warning": "新快照按投递结果抽查，旧快照按已记录的决策判断。分层样本的错误率仅针对已人工标注项，不能代表全群。"}
 
 
 async def _label(host, body):
@@ -207,7 +237,7 @@ async def _label(host, body):
     _, _, sample = await _pool(host, body)
     did, label = body["decision_id"], body["label"]
     r = next((v for v in sample if v["decision_id"] == did), None)
-    if (not r or r["label"] or body.get("action", r["action"]) != r["action"]
+    if (not r or r["label"] or ("action" in body and body["action"] != _display_action(r))
             or (label in {"good_reply", "wrong_target", "should_not_reply"}) != r["speaks"]):
         raise ValueError("抽查项或标签不适用，请刷新。")
     # No await inside the write lock. Reuse the audited replay handler but never return its raw snapshot.

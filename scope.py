@@ -13,6 +13,17 @@ def private_key(key: str) -> bool:
     return bool(_PRIVATE.search(key))
 
 
+def memory_access_lists(config: dict) -> tuple[set[str], set[str] | None]:
+    """Read Memory's session/member lists, including older text configurations."""
+    def ids(raw):
+        values = raw if isinstance(raw, list) else re.split("[,，;；\n]", str(raw or ""))
+        return {str(v).strip() for v in values if str(v).strip()}
+
+    denied = ids(config.get("access_control_disabled_ids"))
+    allowed = ids(config.get("access_control_allowed_ids")) if config.get("access_control_whitelist_enabled") else None
+    return denied, allowed
+
+
 def actual_group(key: str) -> str:
     if match := _GROUP.fullmatch(key):
         raw = match[3]

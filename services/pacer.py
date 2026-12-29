@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 import uuid
+from dataclasses import dataclass
 
 from ..defaults import (
     DEFAULT_BASE_THINKING_DELAY,
@@ -20,7 +21,8 @@ from ..defaults import (
     DEFAULT_PRIVATE_DELAY_SCALE,
     LENGTH_MAX_FRAGMENTS,
 )
-from ..models import GroupChatMode, PacedPlan, PacedSegment
+from ..models import DecisionInput, GroupChatMode, PacedPlan, PacedSegment, ParticipationDecision
+from . import group_interaction as gi
 
 _ROBOTIC_SIGNOFFS = (
     re.compile(r"如果您?还有(?:其他|其它)?(?:任何)?问题[，,]?(?:请)?随时(?:问我|告诉我|找我|联系我)[。!！]?", re.I),
@@ -102,6 +104,44 @@ def _needs_ascii_space(text: str, span: tuple[int, int]) -> bool:
 def scale_delay(delay: float, factor: float = 1.0) -> float:
     clamped = max(0.5, min(2.5, float(factor)))
     return round(max(0.0, float(delay) * clamped), 3)
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyRhythm:
+    """Per-turn multipliers for the built-in pacer. Never shared across rooms or recipients."""
+
+    opening: float = 1.0
+    followup: float = 1.0
+
+
+def reply_rhythm(inp: DecisionInput, decision: ParticipationDecision, *, multi: bool = False) -> ReplyRhythm:
+    if inp.is_private or not decision.should_reply or decision.action not in ("reply", "acknowledge", "clarify"):
+        return ReplyRhythm()
+    direct = inp.explicit_mention or inp.explicit_reply_to_bot or inp.vocative_mention
+    addressed = not multi and (direct or inp.ongoing_bot_thread)
+    if addressed and (gi.SERIOUS.search(inp.text) or gi.ASK.search(inp.text) or decision.reason == "addressed_question"):
+        return ReplyRhythm(0.75, 0.80)
+    if decision.state == "supportive" or gi.VENT.search(inp.text):
+        # Acknowledge promptly, then leave space to read the rest.
+        return ReplyRhythm(0.80, 1.0) if addressed else ReplyRhythm()
+
+    blocks = inp.context_blocks if isinstance(inp.context_blocks, dict) else {}
+    world = blocks.get("world_state")
+    busy = isinstance(world, dict) and world.get("state") in ("busy", "sleep")
+    if busy:
+        return ReplyRhythm(0.90, 1.0) if direct and addressed else ReplyRhythm()
+
+    fast = inp.vibe_mode == GroupChatMode.FAST_BANTER
+    if not addressed:
+        return ReplyRhythm(1.0, 0.85) if fast and decision.state == "playful" else ReplyRhythm()
+    extra = inp.extra if isinstance(inp.extra, dict) else {}
+    familiarity = extra.get("familiarity", blocks.get("familiarity"))
+    familiar = bool(inp.user_id and isinstance(familiarity, dict) and familiarity.get("level") == "high")
+    if fast and (decision.state == "playful" or gi.PLAY.search(inp.text)):
+        return ReplyRhythm(0.80, 0.70)
+    if familiar and inp.ongoing_bot_thread:
+        return ReplyRhythm(0.82, 0.80)
+    return ReplyRhythm(0.90, 0.90) if direct else ReplyRhythm()
 
 
 class StyleShaper:
@@ -341,6 +381,7 @@ class BuiltinPacer:
         delay_scale: float = 1.0,
         jitter_seed: str = "",
         is_private: bool = False,
+        rhythm: ReplyRhythm | None = None,
     ) -> float:
         if float(delay_scale) <= 0.0:
             return 0.0
@@ -353,6 +394,8 @@ class BuiltinPacer:
             target *= 0.85
         elif mode == GroupChatMode.CHILL_FADE or 0.0 < mpm <= 2.5:
             target *= 1.08
+        if rhythm and not is_private:
+            target *= rhythm.opening
         digest = hashlib.sha1(f"{jitter_seed}:{len(clean_in)}:{len(clean_frag)}:{clean_frag[:24]}".encode()).digest()
         jitter = 0.88 + (digest[0] / 255.0) * 0.24
         bounded = max(self.min_typing_delay, min(self.max_typing_delay, target * jitter))
@@ -380,12 +423,17 @@ class BuiltinPacer:
         delay_scale: float = 1.0,
         jitter_seed: str = "",
         is_private: bool = False,
+        rhythm: ReplyRhythm | None = None,
     ) -> float:
         if self.inter_burst_interval <= 0.0 or float(delay_scale) <= 0.0:
             return 0.0
         clean = (fragment_text or "").strip()
         typing_time = len(clean) / max(5.0, self.chars_per_second)
-        base = max(0.2, self.inter_burst_interval * 0.65) + typing_time
+        # Only shorten the pause between bubbles. Longer explanations still need typing time.
+        pause = self.inter_burst_interval * 0.65
+        if rhythm and not is_private:
+            pause *= rhythm.followup
+        base = max(0.2, pause) + typing_time
         if mpm >= 12.0 or mode == GroupChatMode.FAST_BANTER:
             base *= 0.90
         elif mode == GroupChatMode.CHILL_FADE or 0.0 < mpm <= 3.0:
@@ -412,6 +460,7 @@ class BuiltinPacer:
         jitter_seed: str = "",
         target_length: str = "",
         is_private: bool = False,
+        rhythm: ReplyRhythm | None = None,
     ) -> PacedPlan:
         frags_cap = self._resolve_max_fragments(target_length, max_fragments)
         chars_cap = self.default_max_fragment_chars if max_fragment_chars is None else max_fragment_chars
@@ -429,6 +478,7 @@ class BuiltinPacer:
                     delay_scale=delay_scale,
                     jitter_seed=jitter_seed,
                     is_private=is_private,
+                    rhythm=rhythm,
                 )
             else:
                 delay = self.inter_burst_delay(
@@ -438,6 +488,7 @@ class BuiltinPacer:
                     delay_scale=delay_scale,
                     jitter_seed=f"{jitter_seed}:{idx}",
                     is_private=is_private,
+                    rhythm=rhythm,
                 )
             total += delay
             segments.append(PacedSegment(text=frag, delay_seconds=delay))

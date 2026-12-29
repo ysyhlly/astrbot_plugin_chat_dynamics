@@ -62,6 +62,10 @@ SEARCH = frozenset(
         "web_search_exa",
         "web_search_anysearch",
         "web_search_deepseek",
+        "news_search_serpapi",
+        "image_search_serpapi",
+        "finance_search_serpapi",
+        "scholar_search_serpapi",
     }
 )
 REMINDER_CREATE = ("future_task", "create_future_task", "create_scheduled_task", "qts_schedule", "schedule")
@@ -92,9 +96,9 @@ _META = re.compile(
     r"这(?:几?个字|个词|句话)(?:读|是|什么|怎样|怎么|指)|(?:如何|怎么)(?:翻译|读|说)|什么意思|翻译[:：]|解释一下.{0,8}含义"
 )
 _DENIAL = re.compile(
-    r"(?<![分特识区告性类])别(?![人的])|(?<!要)不要|不用|无需|不许|不准|(?<!能)不能|(?<!可)不可以|不必|禁止|拒绝"
+    r"(?<![分特识区告性类])别(?![人的])|(?<!要)不要|不用(?!联网(?:的|也能|也可以)|网络(?:的|也能)|花钱|付费|登录|注册)|无需|不许|不准|(?<!能)不能|(?<!可)不可以|不必|禁止|拒绝"
     r"|没(?:让|叫|请)|不是(?:让|叫|请)|不希望|不需要|不想|不允许|不打算|不应该|不要求|没必要|不执行|不再|请勿|切勿|不让"
-    r"|勿(?=记|发|查|转|搜)|不(?=联网|上网|搜|查|记住|发给|转发|保存|提醒|画图|生成)"
+    r"|勿(?=记|发|查|转|搜)|不(?=联网(?!的?(?:单机|游戏|应用|软件|app)|也能)|上网(?!的?(?:单机|游戏))|搜|查|记住|发给|转发|保存|提醒|画图|生成)"
 )
 _RETRACT = re.compile(r"^(?:算了|取消|停下|别了|不用了|不要了|当我没说|别(?:发|记|查|做|画)了|先等等)[啦吧啊了]*$")
 _SPLIT = re.compile(
@@ -111,8 +115,74 @@ _WORLD = re.compile(
 )
 _STEAM = re.compile(r"steam|蒸汽平台|谁在玩|共同游戏|游戏库|游玩时长|游戏时长|喜加一|史低|最近玩什么", re.I)
 _WEATHER = re.compile(r"天气|气温|下雨|下雪|降雨|刮风|降温|几度")
-_WEB = re.compile(r"联网|上网|网上(?:搜|查|找)|搜索引擎|搜[索一]?下|搜搜|查一?下|查查|帮我[查搜找]|查资料|搜图|搜索")
+_WEB = re.compile(r"联网|上网|网上(?:搜|查|找)|搜索引擎|搜[索一]?下|搜一搜|搜搜|查一?下|查查|帮我[查搜找]|查资料|搜图|搜网页|搜索")
 _EXPLICIT_WEB = re.compile(r"联网|上网|网上(?:搜|查|找)|搜索引擎|搜网页|搜图")
+_LOOKUP_ACTION = re.compile(r"查|搜|找|检索|核实|核对|了解|看看|告诉我")
+_WEB_DISCUSSION = re.compile(
+    r"(?:我|他|她).{0,5}在上网|联网了|上网了|没联网|上网课|联网游戏|联网(?:功能|能力)|怎么联网|联网搜索(?:功能|失效|失败)"
+)
+_CONTEXT_REFERENCE = re.compile(
+    r"这个|那个|这些|那些|上面|前面|之前|上次|刚才|刚刚说|刚说|前文|上文|咱们聊|我们聊|^([它他她]|这事|那件事)"
+)
+_LOOKUP_FILLER = re.compile(
+    r"请你?|麻烦你?|帮我|给我|替我|能不能|可以|能否|你能|你会|联网|上网|网上|搜索|搜一搜|搜|查|找|检索|核实|核对|了解|看看|告诉我|"
+    r"一下子?|下|吧|吗|呢|呀|啊|再|接着|继续|\s"
+)
+_FRESH = re.compile(r"今天|今日|现在|当前|最新|最近|实时|刚刚|本周|本月|这两天|此刻|目前|昨晚")
+_PUBLIC_DATA = re.compile(r"新闻|头条|热搜|快讯|资讯|行情|金价|黄金价格|油价|汇率|股价|大盘|财报|赛果|比分|票房|最新消息")
+_ASK_DATA = re.compile(r"多少钱|多少|几[元块点比]|哪[些个]|什么|有啥|怎么样|如何|涨了没|跌了没|有哪些|有没|谁赢|说说|看看|播报|来点|来份|简报|[吗呢]$")
+_NO_WEB = re.compile(
+    r"(?:(?<!能)不能|(?<!可)不可以|不要|不用|不许|不准|不想|不必|不需要|不允许|别|禁止|拒绝|无需|请勿|切勿|勿).{0,8}"
+    r"(?:(?:联网|上网)(?!的?(?:单机|游戏|应用|软件|app)|也能|也可以|就能)|搜索|外发|外传|上传|外部检索|发出去|在线查|去搜|去查)"
+    r"|不(?:(?:联网|上网)(?!的?(?:单机|游戏|应用|软件|app)|也能|也可以|就能)|搜索|外发|外传|上传)|禁止外部查询|不要用网络|不查网页"
+    r"|(?:别|不要|不用|无需|不必|禁止|不许|不准|勿)(?:再)?(?:搜|查)|仅限本地|(?:只|仅)(?:用|在|能用|能在)?(?:本地|本机|离线)|离线回答|不出本机"
+    r"|(?:不要|禁止|不准|不许|不想|别)(?:再)?(?:把|将).{0,24}(?:发给|发到|传给|传到)"
+)
+_PRIVATE_DATA = re.compile(
+    r"私聊|私信|小窗|悄悄话|个人隐私|聊天内容|聊天截图|家庭住址|手机号|电话号码|身份证|银行卡|验证码|口令|密钥|"
+    r"(?:我的|查(?:询|一?下|查)?|登录|账号|支付|银行卡|Wi-?Fi)密码|密码\s*[:=是为]|"
+    r"快递单号|订单号|运单号|我(?:的)?(?:快递|包裹|订单|行程|日历|通讯录|账号|账户|航班|车票)|"
+    r"(?:bearer\s+|private\s+(?:chat|message))|(?:^|\D)1[3-9]\d{9}(?!\d)|"
+    r"我的(?:api[_ -]?key|token|secret)(?![a-z])|api[_ -]?key(?![a-z])|"
+    r"(?:access|refresh|auth|session|bearer|csrf|bot|user|id)[_ -]?token(?![a-z])|"
+    r"(?:client|app|api|webhook|signing)[_ -]?secret(?![a-z])|"
+    r"(?:api[_ -]?key|token|secret)[a-z0-9_-]*\s*[:=]|sk-[a-z0-9_-]{12,}", re.I,
+)
+
+
+def search_blocked(text: str, quote: str = "") -> bool:
+    """A refusal applies to the entire turn, including a later freshness question."""
+    for part in (text, quote):
+        clean = re.sub(r"[\u200b-\u200f\ufeff]+", "", part or "")
+        compact = re.sub(r"\s+", "", clean)
+        if _NO_WEB.search(compact) or _PRIVATE_DATA.search(clean) or _PRIVATE_DATA.search(compact):
+            return True
+    return False
+
+
+def fresh_lookup(clause: str) -> bool:
+    """A public, time-sensitive question, never a date or a bare news reference alone."""
+    return bool(_FRESH.search(clause) and _PUBLIC_DATA.search(clause) and _ASK_DATA.search(clause)
+                and not re.search(r"听说|他说|她说|我(?:看|听|刷|说|问)|转述|新闻里|新闻说|能不能不", clause))
+
+
+def _lookup_clause(clause: str, *, explicit: bool = False, image: bool = False) -> bool:
+    if _WEB_DISCUSSION.search(clause) or _NARRATIVE.search(clause) or _DISCUSSION.search(clause):
+        return False
+    if not (_WEB.search(clause) and _LOOKUP_ACTION.search(clause)):
+        return not explicit and fresh_lookup(clause)
+    if explicit and not image:
+        # A private search needs its own subject. A current image can itself supply one.
+        subject = _LOOKUP_FILLER.sub("", clause)
+        return bool(re.search(r"\w", subject) and not _CONTEXT_REFERENCE.search(subject))
+    return True
+
+
+def public_lookup(text: str, *, explicit: bool = False, image: bool = False) -> bool:
+    """Private turns require a direct search request, never just a timely question."""
+    return any(_lookup_clause(c, explicit=explicit, image=image) for c in request_clauses(text))
+
+
 # Narrative statements (including a third party giving an order) never grant an action.
 _NARRATIVE = re.compile(
     r"^(?:刚才|昨天|之前|今天|已经)?(?:我|他|她|别人|朋友|有人|大家)"
@@ -315,11 +385,8 @@ def request_groups(clauses: list[str], *, wiki: bool) -> dict[str, set[str]]:
                 local.pop("remind", None)
                 kind = "cancel_reminder" if _CANCEL_REMINDER.search(clause) else "list_reminder"
                 local[kind] = set(REMINDER_MANAGE)
-        if _WEB.search(clause) and not re.search(
-            r"(?:我|他|她).{0,5}在上网|联网了|上网了|没联网|上网课|联网游戏", clause
-        ):
-            if (_EXPLICIT_WEB.search(clause) and _QUESTION.search(clause)) or (not local and not wiki):
-                local["search"] = set(SEARCH)
+        if _lookup_clause(clause) and ((_EXPLICIT_WEB.search(clause) and _QUESTION.search(clause)) or (not local and not wiki)):
+            local["search"] = set(SEARCH)
         groups.update(local)
     if "cancel_reminder" in groups:
         groups.pop("list_reminder", None)

@@ -18,7 +18,7 @@ def _extract_persona_prompt(obj: Any) -> str:
     return str(getattr(obj, "system_prompt", "") or getattr(obj, "prompt", "") or "").strip() if obj is not None else ""
 
 
-async def resolve_persona(context: Any, umo: str) -> tuple[str, str]:
+async def resolve_persona(context: Any, umo: str) -> tuple[str | None, str]:
     """Resolve active `(persona_id, persona_system_prompt)` from AstrBot host managers."""
     persona_id, persona_prompt = "", ""
     if (conv_mgr := getattr(context, "conversation_manager", None)) is not None and umo:
@@ -32,6 +32,7 @@ async def resolve_persona(context: Any, umo: str) -> tuple[str, str]:
                         persona_id = raw_pid
         except Exception as exc:
             logger.debug("Conversation persona lookup failed for %s: %s", umo, exc)
+            return None, ""
 
     if (persona_mgr := getattr(context, "persona_manager", None)) is not None:
         if persona_id:
@@ -40,9 +41,12 @@ async def resolve_persona(context: Any, umo: str) -> tuple[str, str]:
                 try:
                     p_obj = await _maybe_await(lookup_fn(persona_id))
                     persona_id, persona_prompt = ("", "") if p_obj is None else (persona_id, _extract_persona_prompt(p_obj))
-                except Exception as exc:
+                except (LookupError, ValueError) as exc:
                     logger.debug("Persona '%s' lookup failed (%s); falling back to default.", persona_id, exc)
                     persona_id = ""
+                except Exception as exc:
+                    logger.debug("Persona lookup unavailable for %s: %s", umo, exc)
+                    return None, ""
             elif isinstance(pv3 := getattr(persona_mgr, "personas_v3", None), list):
                 matched = next((p for p in pv3 if isinstance(p, dict) and str(p.get("name") or "") == persona_id), None)
                 persona_id, persona_prompt = ("", "") if matched is None else (persona_id, _extract_persona_prompt(matched))
@@ -54,8 +58,9 @@ async def resolve_persona(context: Any, umo: str) -> tuple[str, str]:
                     persona_prompt = _extract_persona_prompt(default_p)
             except Exception as exc:
                 logger.debug("Default persona lookup failed for %s: %s", umo, exc)
+                return None, ""
 
-    if not persona_prompt:
+    if not persona_id and not persona_prompt:
         if isinstance(sel := getattr(getattr(context, "provider_manager", None), "selected_default_persona", None), dict):
             persona_id = persona_id or str(sel.get("name") or "").strip()
             persona_prompt = _extract_persona_prompt(sel)

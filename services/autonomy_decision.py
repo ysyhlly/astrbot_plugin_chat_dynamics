@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from ..defaults import AUTONOMY_DECISION_PROMPT, AUTONOMY_SPEAK_PROMPT
@@ -203,10 +203,11 @@ def build_decision_prompt(*, state: dict[str, Any], clock: dict[str, Any], group
 
 def build_speak_prompt(*, state: dict[str, Any], clock: dict[str, Any], intent: dict[str, Any] | None,
                        thought: str, recent_lines: list[str], group_id: str, character: dict[str, Any] | None = None,
-                       idle_minutes: float = 0, prior_openers: list[str] | None = None, retry: bool = False) -> tuple[str, str]:
+                       idle_minutes: float = 0, prior_openers: list[str] | None = None, retry: bool = False,
+                       strategy: str = "") -> tuple[str, str]:
     """Return (system, user) for the content-generation call."""
     if intent and intent.get("source") in OPENING_SOURCES:
-        return AUTONOMY_SPEAK_PROMPT, opening_prompt(_character_line(character, 600), intent, retry=retry)
+        return AUTONOMY_SPEAK_PROMPT, opening_prompt(_character_line(character, 600), intent, retry=retry, strategy=strategy)
     lines = [
         _character_line(character, 600), "## 此刻",
         f"时间状态：{clock.get('state')}，正在{clock.get('activity_label') or '做自己的事'}，"
@@ -227,8 +228,12 @@ def build_speak_prompt(*, state: dict[str, Any], clock: dict[str, Any], intent: 
             lines.append("只自然分享一小段原文或创意，不提来源、人物和创作过程，不编造经历。不适合就 [SKIP]。")
         elif source == "memory":
             facts = intent.get("cue_facts") or {}
-            if stamp := facts.get("source_at"):
-                lines.append(f"原发言日期 {datetime.fromtimestamp(stamp):%Y-%m-%d}，相对日期只以原话当天计算。")
+            try:
+                day = date.fromisoformat(str(facts.get("source_day") or ""))
+            except ValueError:
+                day = datetime.fromtimestamp(facts["source_at"]).date() if facts.get("source_at") else None
+            if day:
+                lines.append(f"原发言日期 {day.isoformat()}，相对日期只以原话当天计算。")
             if facts.get("phase") == "past":
                 lines.append("约定的时间已过。只可用过去时问结果，不重提时刻或日期。")
             lines.append("这是群友说过的事，未证实你有参与。不要认领、承诺、催促、杜撰改期或约定。")

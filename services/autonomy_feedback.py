@@ -5,10 +5,59 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..sdk.growth import group_scope
+from ..sdk.member_preferences import excluded_users
 from . import autonomy_receipts
-from .autonomy_decision import normalize_utterance
+from .autonomy_decision import normalize_utterance, opening_terms
 from .autonomy_gate import local_day
+from .autonomy_opening import OPENING_SOURCES
 from .turn_input import standalone_stop
+
+_PUSHBACK = re.compile(
+    r"(?:你(?:这样|这么)(?:问|说|发)|你(?:老是|一直)(?:问|发|说)|你发的这些)(?:也|真的|真|有点|太|好|很){0,3}"
+    r"(?:烦人?|尴尬|打扰人|让人不舒服)了?[。！!啊呀\s]*"
+)
+_QUESTION = re.compile(r"[？?]|(?:吗|么|呢|嘛)[。！!～~ ]*$")
+_FOLLOWUP = re.compile(
+    r"^(?:我(?:也|倒是|一般|更|通常|偏爱)|换我|我的话|比如呢|为什么呀?[?？]?$|然后呢|后来呢|"
+    r"确实|同感|有道理|还真是|展开说说|详细说说)"
+)
+
+
+def opening_form(text: str) -> str:
+    return "question" if _QUESTION.search(text) else "statement"
+
+
+def expression_strategy(store: Any, pid: str, umo: str, source: str, now: float) -> str:
+    """Choose only a delivery style. Never put audience IDs, quotes or learned text in a prompt."""
+    if not pid or not group_scope(umo) or source not in OPENING_SOURCES:
+        return ""
+    history = store.fetchall(
+        "SELECT json_extract(detail_json,'$.reaction') AS reaction,json_extract(detail_json,'$.form') AS form "
+        "FROM autonomy_outcomes o LEFT JOIN autonomy_cycles c USING(cycle_id) "
+        "WHERE o.umo=? AND outcome_at BETWEEN ? AND ? AND json_valid(detail_json) "
+        "AND json_extract(detail_json,'$.persona_id')=? AND json_extract(detail_json,'$.opening_source')=? "
+        "AND (c.cycle_id IS NULL OR (c.mode='live' AND c.action='speak' AND c.umo=o.umo AND c.persona_id=?)) "
+        "AND json_array_length(detail_json,'$.platform_msg_ids')>0 "
+        "AND outcome IN ('negative','ignored','replied') AND json_type(detail_json,'$.last_activity') IS NULL "
+        "AND json_extract(detail_json,'$.reaction') IN ('pushback','cold','followup') "
+        "ORDER BY outcome_at DESC, sent_at DESC LIMIT 3",
+        (umo, now - 14 * 86400, now, pid, source, pid),
+    )
+    pushbacks = [i for i, row in enumerate(history) if row["reaction"] == "pushback"]
+    if pushbacks:
+        # Recover from a single older pushback once two newer openings drew positive follow-ups.
+        recovered = len(pushbacks) == 1 and pushbacks[0] >= 2 and all(r["reaction"] == "followup" for r in history[:2])
+        if not recovered:
+            return "reduce_pressure"
+    if len(history) >= 2 and all(row["reaction"] == "cold" for row in history[:2]):
+        return "change_angle"
+    if history and history[0]["reaction"] == "followup":
+        if history[0]["form"] == "statement":
+            return "share_detail"
+        if history[0]["form"] == "question":
+            return "easy_question"
+    return ""
 
 
 def _refusal(text: str, names=()) -> bool:
@@ -58,16 +107,27 @@ async def stop_on_quote(service: Any, event: Any) -> None:
         return
     records = service.store.fetchall(
         "SELECT o.*,c.decision_json FROM autonomy_outcomes o LEFT JOIN autonomy_cycles c USING(cycle_id) "
-        "WHERE o.umo=? AND o.sent_at BETWEEN ? AND ? AND json_valid(o.detail_json) "
+        "WHERE o.umo=? AND o.outcome<>'stale' AND o.sent_at BETWEEN ? AND ? AND json_valid(o.detail_json) "
         "AND ((c.persona_id=? AND c.umo=o.umo AND c.mode='live' AND c.action='speak') "
         "OR (c.cycle_id IS NULL AND json_extract(o.detail_json,'$.persona_id')=?)) "
         "AND EXISTS(SELECT 1 FROM json_each(o.detail_json,'$.platform_msg_ids') WHERE CAST(value AS TEXT)=?) "
         "ORDER BY o.sent_at DESC LIMIT 1", (event.umo, event.timestamp-30*86400, event.timestamp, pid, pid, reply_to))
+    author = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "")
+    active = str(meta.get("bot_id") or "")
+    if not records:
+        # Keep only validated stop references during the transport await. No message text survives.
+        pending = getattr(service, "pending_stops", {}).get((event.umo, pid))
+        if (pending is not None and len(pending) < 32 and active and (not author or author == active)
+                and str(event.sender_id) not in {"bot", active}
+                and not _other_recipient(meta.get("mentioned_ids"), active, event.mentions_bot)
+                and _refusal(event.text, (*names, active))):
+            pending.setdefault((active, reply_to), event.timestamp)
+        return
     for row in records:
         detail = service.store.loads_json(row["detail_json"], {})
         bot = str(detail.get("bot_id") or "")
-        author = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "")
         if (str(event.sender_id) in {"bot", bot} or (bot and author and author != bot)
+                or (active and bot and active != bot)
                 or _other_recipient(meta.get("mentioned_ids"), bot, getattr(event, "mentions_bot", False))
                 or not _refusal(event.text, (*names, bot))):
             return
@@ -76,6 +136,18 @@ async def stop_on_quote(service: Any, event: Any) -> None:
         detail.update(signal="quoted_id", delay_seconds=round(event.timestamp - row["sent_at"], 1))
         await _refuse(service, row, detail, now=event.timestamp, work_persona=pid if work else "")
         return
+
+
+async def consume_stop(service, cycle_id, pid, pending, ids, sent_at):
+    row = service.store.fetchone("SELECT * FROM autonomy_outcomes WHERE cycle_id=?", (cycle_id,))
+    if row:
+        detail = service.store.loads_json(row["detail_json"], {})
+        matches = [at for (bot, mid), at in pending.items() if mid in ids and bot == detail.get("bot_id")]
+        if not matches:
+            return
+        seen = max(sent_at, min(matches))
+        detail.update(signal="quoted_id", delay_seconds=round(seen - sent_at, 1))
+        await _refuse(service, row, detail, now=seen, work_persona=pid if detail.get("work_sent") else "")
 
 
 def _topic_match(left: str, right: str) -> bool:
@@ -87,7 +159,8 @@ def _topic_match(left: str, right: str) -> bool:
     return any(a[i:i+3] not in simple and a[i:i+3] in b for i in range(len(a) - 2))
 
 
-def attribute(store: Any, row: dict[str, Any], cycle: dict[str, Any], *, peer_bots: set[str], anchors: list | None = None) -> dict[str, Any]:
+def attribute(store: Any, row: dict[str, Any], cycle: dict[str, Any], *, peer_bots: set[str],
+              anchors: list | None = None, hidden: set[str] | None = None) -> dict[str, Any]:
     detail = store.loads_json(row.get("detail_json"), {}) or {}
     sent_at = float(row["sent_at"])
     end = float(row["window_ends_at"])
@@ -96,7 +169,7 @@ def attribute(store: Any, row: dict[str, Any], cycle: dict[str, Any], *, peer_bo
     originals = {normalize_utterance(t) for t in [text, *text.splitlines()] if t.strip()}
     users = store.fetchall(
         "SELECT user_id,msg_id,created_at,reply_to_id,reply_to_text,reply_to_sender_id,explicit_reply_to_bot,explicit_mention,"
-        "trigger_text,mentioned_ids_json FROM decision_snapshots WHERE umo=? AND created_at>? AND created_at<=? "
+        "trigger_text,mentioned_ids_json,decision_json FROM decision_snapshots WHERE umo=? AND created_at>? AND created_at<=? "
         "ORDER BY created_at,decision_id",
         (row["umo"], sent_at, end),
     )
@@ -104,17 +177,40 @@ def attribute(store: Any, row: dict[str, Any], cycle: dict[str, Any], *, peer_bo
     # when deciding whether a mention was the first response after the opener.
     first = True
     matched = None
-    excluded = {"", "bot", str(detail.get("bot_id") or ""), *peer_bots}
+    bot = str(detail.get("bot_id") or "")
+    excluded = {"", "bot", bot, *peer_bots}
+    pid = str(detail.get("persona_id") or cycle.get("persona_id") or "")
+    speakers = set()
+    terms = opening_terms(text)
+    possible_reply = False
     first_log = store.fetchone(
         "SELECT msg_id,created_at FROM decision_log WHERE umo=? AND created_at>? AND created_at<=? "
         "AND user_id NOT IN (SELECT value FROM json_each(?)) ORDER BY created_at,id LIMIT 1",
-        (row["umo"], sent_at, end, store.dumps_json(sorted(excluded))),
+        (row["umo"], sent_at, end, store.dumps_json(sorted(excluded.union(hidden or ())))),
     )
     for msg in users:
         uid = str(msg["user_id"] or "")
         if uid in excluded:
             continue
+        decision = store.loads_json(msg["decision_json"], None)
+        if not isinstance(decision, dict) or decision.get("is_private"):
+            continue
+        graph = decision.get("graph", {})
+        routing = decision.get("routing", {})
+        if (not isinstance(graph, dict) or not isinstance(routing, dict) or graph.get("at_all")
+                or (pid and "persona_id" in graph and (graph["persona_id"] or "default") != pid)
+                or (bot and bot != "bot" and graph.get("bot_id") and str(graph["bot_id"]) != bot)
+                or (routing.get("addressee_ids") and routing.get("bot_is_addressee") is False)):
+            continue
         mid = str(msg.get("reply_to_id") or "")
+        response = str(msg["trigger_text"] or "").strip()
+        # Opting out cannot erase an exact request to stop. No other reaction can be learned here.
+        if (hidden and uid in hidden) or decision.get("delivery_status") == "shadow":
+            if not (mid and mid in ids and _refusal(response, (bot,))):
+                continue
+        mentions = store.loads_json(msg["mentioned_ids_json"], [])
+        if not isinstance(mentions, list):
+            continue
         quoted = normalize_utterance(msg.get("reply_to_text") or "")
         delay = float(msg["created_at"]) - sent_at
         match = ""
@@ -124,29 +220,45 @@ def attribute(store: Any, row: dict[str, Any], cycle: dict[str, Any], *, peer_bo
             match = "quoted_text"
         elif (first and delay <= 120 and msg["explicit_mention"] and not mid and not quoted
               and (not first_log or first_log["msg_id"] == msg["msg_id"] or first_log["created_at"] > msg["created_at"])
-              and len(store.loads_json(msg["mentioned_ids_json"], []) or []) <= 1
-              and _topic_match(text, str(msg.get("trigger_text") or ""))):
+              and len(mentions) <= 1 and _topic_match(text, response)):
             match = "direct_topic"
         first = False
+        if (not mid and not quoted and not msg["explicit_mention"] and not mentions and not msg["reply_to_sender_id"]
+                and len(normalize_utterance(response)) >= 3):
+            # An unquoted continuation is insufficient evidence for a change in style.
+            possible_reply |= bool(terms.intersection(opening_terms(response)) or routing.get("bot_is_addressee")
+                                   or _FOLLOWUP.match(response))
+            speakers.add(uid)
         if match:
-            bot = str(detail.get("bot_id") or "")
             if ((bot and msg["reply_to_sender_id"] and msg["reply_to_sender_id"] != bot)
-                    or _other_recipient(store.loads_json(msg["mentioned_ids_json"], []), bot, msg["explicit_mention"])):
+                    or _other_recipient(mentions, bot, msg["explicit_mention"])):
                 continue
-            negative = _refusal(str(msg["trigger_text"] or ""), (detail.get("bot_id"),))
+            negative = _refusal(response, (bot,))
+            reaction = "insufficient"
+            if negative or _PUSHBACK.fullmatch(response):
+                reaction = "pushback"
+            elif len(normalize_utterance(response)) >= 3 and (
+                terms.intersection(opening_terms(response)) or _FOLLOWUP.match(response)
+            ):
+                reaction = "followup"
             result = {**detail, "signal": match, "delay_seconds": round(delay, 1),
-                      "outcome": "negative" if negative else "replied"}
+                      "reaction": reaction, "outcome": "negative" if negative else "replied"}
             # A later attributed stop takes precedence even for ordinary openers.
             if negative:
                 return result
-            matched = matched or result
-            if anchors is not None and len(anchors) < 4 and msg["msg_id"]:
+            if not matched or (matched["reaction"] == "insufficient" and reaction == "followup") or reaction == "pushback":
+                matched = result
+            if anchors is not None and len(anchors) < 4 and msg["msg_id"] and reaction != "pushback":
                 anchors.append({"message_id": str(msg["msg_id"]), "sender_id": uid, "timestamp": msg["created_at"]})
     if matched:
+        if matched["reaction"] == "pushback":
+            # Discomfort is neither an invitation nor a stop command. Do not grant a quota reset
+            # or turn this into a permanent World project veto.
+            matched["outcome"] = "ignored"
         return matched
-    # Both are unconfirmed for the World receipt and the daily safety streak.
-    # The signal determines whether we have evidence for social learning.
-    return {**detail, "signal": "no_activity" if first and not first_log else "no_direct_response", "outcome": "ignored"}
+    # Require evidence of several people continuing a conversation before treating a miss as weak timing feedback.
+    return {**detail, "signal": "no_activity" if first and not first_log else "no_direct_response",
+            "reaction": "cold" if text and not possible_reply and len(speakers) >= 2 else "insufficient", "outcome": "ignored"}
 
 
 async def resolve_due(service: Any, now: float) -> None:
@@ -169,9 +281,12 @@ async def resolve_due(service: Any, now: float) -> None:
         staged = detail.get("pending_feedback") if work else None
         if staged:
             outcome = staged["outcome"]
-            detail.update(signal=staged["signal"], delay_seconds=staged.get("delay_seconds"))
+            detail.update(signal=staged["signal"], reaction=staged.get("reaction", "insufficient"),
+                          delay_seconds=staged.get("delay_seconds"))
         else:
-            detail = attribute(service.store, row, cyc, peer_bots=peers, anchors=anchors if work else None)
+            hub = getattr(service.scheduler, "hub", None)
+            hidden = excluded_users(umo, hub=hub) | excluded_users(umo, "proactive", hub=hub)
+            detail = attribute(service.store, row, cyc, peer_bots=peers, anchors=anchors if work else None, hidden=hidden)
             outcome = detail.pop("outcome")
         if outcome == "negative":
             pid = str(cyc.get("persona_id") or detail.get("persona_id") or "")
@@ -188,7 +303,7 @@ async def resolve_due(service: Any, now: float) -> None:
                     packet = await materials(service, cyc["persona_id"], umo, "response", response=anchor)
                     refs.extend(packet.get("refs", []))
             staged = {"outcome": outcome, "signal": detail["signal"], "delay_seconds": detail.get("delay_seconds"),
-                      "refs": refs[:4]}
+                      "refs": refs[:4], "reaction": detail["reaction"]}
             if not repo.stage_feedback(cycle_id, staged):
                 continue
         if work:

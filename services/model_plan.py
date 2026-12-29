@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import Counter
 
 from ..sdk.model_routes import MODEL_FIELDS
-from . import astra_vision
 from .model_catalog import by_id, preferred, public_id
 
 CORE = "chat_dynamics"
@@ -129,7 +128,7 @@ def templates(form, pools, native, preferred_main="", *, draft=False):
         if key == "local":
             preset.update(main=local_choice(form["main"]), local_text=True)
         else:
-            if form["local_text"] and not draft:
+            if form["local_text"] and (not draft or preferred_main):
                 preset["main"] = preferred_main or native.get(PRIMARY) or form["main"]
             preset["local_text"] = False
         preset["background"] = local_choice(form["background"] or form["main"]) if key == "economy" else ""
@@ -194,11 +193,14 @@ def inspect_plan(form, native, current, pools, options, *, core_local=False):
             touched_embeddings = True
             if options[row["module"]].get("indexed"):
                 blocked.append(f"{name}已有索引。请保留原向量模型，切换前需独立迁移索引。")
-        if role == "vision" and pid and not (by_id(pools, pid) or {}).get("vision"):
+        if role == "vision" and pid:
+            reader = by_id(pools, pid) or {}
+            if reader.get("vision"):
+                continue
             if key in selected:
                 blocked.append(f"{name}没有通过本地视觉能力检查。")
-            elif key == CORE + ".vision_provider" and pid == astra_vision.PROVIDER:
-                notes.append("安安的 Astra 识图按配置中心的单独授权生效。切换至本地识图后不再向 Astra 发送画面或音轨。")
+            elif key == CORE + ".vision_provider" and reader.get("astra_vision"):
+                notes.append("Astra 图像识别按配置中心的单独授权生效。切换至本地识图后不再向 Astra 发送画面或音轨。")
             else:
                 notes.append(f"{name}的原配置未通过本地识图检查，相关任务可能跳过。")
         if role not in TEXT:

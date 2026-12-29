@@ -27,6 +27,31 @@ def local_provider(provider):
             and hp._classify_endpoint_url(str(actual), "")[0])
 
 
+def remote_allowed(ctx, provider, pid):
+    """Use the configured Astra reply destination for this turn's evidence only."""
+    from . import astra_vision
+
+    extra = ctx.extra
+    if (not pid or pid != extra.get("_remote_evidence_provider")
+            or extra.get("_core_local_text") or extra.get("_models_local_text")):
+        return False
+    tuning = extra.get("_vision_tuning") or {}
+    if tuning.get("media_privacy_strict") is not False or not valid_origin(ctx):
+        return False
+    if extra.get("_media_local_only"):
+        return False
+    if extra.get("_untrusted_media") and (tuning.get("media_input_mode") != "host"
+                                          or tuning.get("media_understand_reply_enabled") is not True):
+        return False
+    if any(astra_vision.keep_local(text) for text in (ctx.trigger_text, extra.get("reply_text"), extra.get("reply_to_text"))):
+        return False
+    try:
+        astra_vision.binding(provider, pid, capability="text")
+    except ValueError:
+        return False
+    return True
+
+
 async def _retrieve(manager, names, config, query):
     lookup = getattr(manager, "get_kb_by_name", None)
     bindings = dict.fromkeys(names)
