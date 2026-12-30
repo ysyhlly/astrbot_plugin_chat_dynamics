@@ -35,7 +35,9 @@ from ..defaults import (
     LENGTH_GOALS_ZH,
     REPLY_HYGIENE_PROMPT_ZH,
 )
+from ..sdk.member_preferences import excluded_users
 from .autonomy_config import autonomy_tuning_from_config
+from .decision_codec import is_public_turn, public_invitation
 from .delivery_control import (
     ActiveDelivery,
     await_cancellable,
@@ -251,8 +253,9 @@ def apply_homeostatic_context(
     is_direct: bool,
     is_ongoing: bool,
     now: float,
-) -> None:
-    """Compute homeostatic & adaptive feedback deltas and inject `rhythm_state` into `dec_input.context_blocks`."""
+    shadow: bool = False,
+) -> bool:
+    """Attach replayable pacing data and identify a possible public turn for later accounting."""
     ctx_blocks = getattr(dec_input, "context_blocks", None)
     extra = getattr(dec_input, "extra", None)
     world_state = ctx_blocks.get("world_state") if isinstance(ctx_blocks, dict) else None
@@ -261,6 +264,22 @@ def apply_homeostatic_context(
         timing_miss_rate = ctx_blocks.get("timing_miss_rate")
         if timing_miss_rate is None and isinstance(mem_sig := ctx_blocks.get("memory_signals"), dict):
             timing_miss_rate = mem_sig.get("timing_miss_rate")
+    feedback = None
+    if isinstance(extra, dict) and "ambient_feedback" in extra:
+        feedback = extra["ambient_feedback"] or {}
+    elif timing_miss_rate is not None:
+        # Legacy Memory reports a pooled rate without a reliable sample size or audience.
+        try:
+            rate = float(timing_miss_rate)
+            timing_miss_rate = min(0.25, rate) if 0 <= rate <= 1 else None
+        except (TypeError, ValueError, OverflowError):
+            timing_miss_rate = None
+    eligible = is_public_turn(dec_input) and not shadow and not is_direct and not is_ongoing
+    if eligible:
+        speakers = {dec_input.user_id, *dec_input.metadata.get("speaker_ids", ())}
+        eligible = speakers.isdisjoint(scheduler.runtime_tuning.get("peer_bot_ids") or ()) and speakers.isdisjoint(
+            excluded_users(umo, "proactive", hub=scheduler.hub)
+        )
     join_delta, conf_delta, rhythm_ctx = scheduler.room_budget.compute_homeostatic_adjustment(
         umo,
         presence_knob=presence_knob,
@@ -268,12 +287,17 @@ def apply_homeostatic_context(
         is_ongoing=is_ongoing,
         world_state=world_state,
         timing_miss_rate=timing_miss_rate,
+        ambient_feedback=feedback,
+        telemetrics=dec_input.telemetrics,
+        invitation=eligible and public_invitation(dec_input),
+        eligible=eligible,
         now=now,
     )
     dec_input.homeostatic_join_delta = join_delta
     dec_input.homeostatic_conf_delta = conf_delta
     if isinstance(ctx_blocks, dict):
         ctx_blocks["rhythm_state"] = rhythm_ctx
+    return eligible and scheduler.room_budget.homeostatic_enabled
 
 
 def apply_post_decision_gates(

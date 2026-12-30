@@ -179,7 +179,7 @@
           "type": "float",
           "default": 70,
           "label": "参与分数门槛（%）",
-          "hint": "0–100，越高越谨慎；达标且其他规则允许时才接话。真实 @ 不受此门槛限制。",
+          "hint": "0–100，越高越谨慎。调高时会同时收紧常规判定和公开话题校准。真实 @ 不受此门槛限制。",
           "tier": "advanced",
           "min": 0,
           "max": 100,
@@ -219,11 +219,41 @@
           "step": 1
         },
         {
+          "key": "calibrated_ambient_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "公开话题接话校准",
+          "hint": "内置 Jev 和 LLM 可复核未达常规参与分的公开话题。明确指向其他人的消息和拒绝接话的信号会阻止校准。关闭后只使用常规判定。",
+          "tier": "advanced"
+        },
+        {
+          "key": "calibrated_ambient_sensible_floor",
+          "type": "float",
+          "default": 0.36,
+          "label": "懂事档接话校准门槛",
+          "hint": "懂事档复核公开话题时使用的基础参与分数，默认 0.36。数值越高，越少主动接话。",
+          "tier": "advanced",
+          "min": 0.05,
+          "max": 0.95,
+          "step": 0.01
+        },
+        {
+          "key": "calibrated_ambient_lively_floor",
+          "type": "float",
+          "default": 0.23,
+          "label": "活跃档接话校准门槛",
+          "hint": "活跃档复核公开话题时使用的基础参与分数，默认 0.23。数值越高，越少主动接话。",
+          "tier": "advanced",
+          "min": 0.05,
+          "max": 0.95,
+          "step": 0.01
+        },
+        {
           "key": "ambient_cooldown_seconds",
           "type": "float",
           "default": 18,
           "label": "群级主动发言冷却 (秒)",
-          "hint": "同一群两次非点名公开主动发言之间的最短间隔（默认 18 秒）；@机器人、引用、私聊与自然续聊不受此冷却限制。",
+          "hint": "同一群两次公开主动发言的最短间隔，默认 18 秒。按成员拆分会话时，同平台、群号、机器人账号与人格共享限额。@机器人、引用机器人、私聊与自然续聊不占用限额。",
           "tier": "advanced",
           "min": 0,
           "max": 120,
@@ -256,7 +286,7 @@
           "type": "bool",
           "default": true,
           "label": "稳态平滑调节（防刷屏与防沉默）",
-          "hint": "刚说完短时间内适度收紧主动门槛，长时间旁听活跃群聊后温和放宽公开话题门槛；角色睡眠或忙碌时不放宽。",
+          "hint": "按会话计算公开话题和实际发言。多人快聊时连续接话会收紧门槛，低频群多次错过公开讨论后会适度放宽求助、提问和兴趣话题。睡眠或勿扰时不放宽。",
           "tier": "advanced"
         },
         {
@@ -269,6 +299,14 @@
           "min": 30,
           "max": 300,
           "step": 10
+        },
+        {
+          "key": "jev_vision_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "Jev 多模态参与决策",
+          "hint": "仅本机 Jev Multimodal。需开启允许理解接话并关闭媒体隐私严格档。当前发言优先，连同引用最多两张缩略图，识图失败时在剩余时限内改用文字。",
+          "tier": "advanced"
         },
         {
           "key": "jev_timeout",
@@ -297,7 +335,7 @@
           "type": "float",
           "default": 8,
           "label": "决策超时秒数",
-          "hint": "范围 1~30 秒，作为 Jev / LLM 决策请求的总超时上限；不重试。开启语义未说完智能等待（semantic_completion_enabled）时，短引子或纯图片的私聊/@机器人也会先经轻判确认是否说完；决策超时继续旁听。",
+          "hint": "范围 1~30 秒，包含 Jev 图片失败后的文字回退。开启语义未说完智能等待时，短引子或纯图片的私聊/@机器人也会先经轻判确认是否说完；决策超时继续旁听。",
           "tier": "advanced",
           "min": 1,
           "max": 30,

@@ -100,6 +100,12 @@ class LLMGateway:
         self._embedding_route = resolve_route
         self._backends["embed"] = fn
 
+    def embedding_signature(self, provider_id: str = "") -> tuple[str, str, str, int]:
+        """Identify a persistent index without sending a probe. Zero means the dimension is not advertised."""
+        if self._embedding_route is None:
+            return provider_id, "", "sdk", 0
+        return self._embedding_route(provider_id).signature
+
     def bind_budget(self, budget: Any) -> None:
         """Attach an optional priority budget scheduler so background jobs yield to interactive replies."""
         self._budget = budget

@@ -563,7 +563,7 @@ class AutonomyService:
         elif action == "speak":
             result = await draft_and_send(
                 self, pid=persona_id, mode=mode, group=group, ws=ws, cycle_id=cycle_id, now=now,
-                started_mono=started_mono, decision=decision, target=target,
+                started_mono=started_mono, decision=decision, target=target, trigger=trigger,
             )
             llm_calls += result.pop("llm_calls")
             tokens_in += result.pop("tokens_in")

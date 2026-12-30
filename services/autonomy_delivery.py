@@ -80,7 +80,8 @@ def repeated_topic(text: str, unanswered: list[str]) -> bool:
 
 async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, Any], ws: dict[str, Any],
                          cycle_id: str, now: float, started_mono: float, decision: dict[str, Any],
-                         target: dict[str, Any] | None = None, post: dict[str, Any] | None = None) -> dict[str, Any]:
+                         target: dict[str, Any] | None = None, post: dict[str, Any] | None = None,
+                         trigger: str = "scheduled") -> dict[str, Any]:
     gid, umo = group["group_id"], group["umo"]
     thought = str((post or {}).get("seed") or decision.get("new_thought") or "").strip()
     intent = target if target is not None else new_intent(pid, group, thought, now=now, post=post)
@@ -292,7 +293,8 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         receipts[umo, pid] = pending
         return True
 
-    metadata = {"autonomy_intent_id": iid, "cycle_id": cycle_id, "autonomy": True}
+    metadata = {"autonomy_intent_id": iid, "cycle_id": cycle_id, "autonomy": True,
+                "autonomy_trigger": "postscript" if post else trigger}
     if single:
         # Core uses this existing flag to cap pacing and merge custom fragments.
         metadata["reading_opener"] = True
@@ -358,7 +360,10 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         if target is None:
             await mutate("drop", reason=why)
         else:
-            await mutate("release", failed=why not in {"delivery_interrupted", "cooldown_active", "shadow_mode", "account_unavailable"})
+            await mutate("release", failed=why not in {
+                "delivery_interrupted", "cooldown_active", "shadow_mode", "account_unavailable",
+                "ambient_cooldown", "ambient_rate_limit", "ghost_mode",
+            })
         return finish(prefix + "send_blocked:" + why, draft_text=text)
 
     if not recorded:

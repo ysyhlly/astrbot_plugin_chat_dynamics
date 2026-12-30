@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -16,7 +17,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..sdk.gateway import sanitize_error_text
-from ..sdk.model_profiles import JEV_CLOSURE_MODEL, jev_enabled, profile
+from ..sdk.model_profiles import JEV_CLOSURE_MODEL, jev_enabled, local_url, profile
 from ..sdk.usage import token_total
 from .bge_context import bge_state
 from .closure_confirmation import (
@@ -24,6 +25,8 @@ from .closure_confirmation import (
     _confirm_jev_closure,
     _local_closure_confirmation,
 )
+from .decision_codec import parse_decision_answers
+from .jev_vision import prepare_images
 
 logger = logging.getLogger("chat_dynamics.jev")
 CURRENT_DECISION_UMO: ContextVar[str] = ContextVar("_dynamics_decision_umo", default="")
@@ -327,6 +330,7 @@ async def _post_http_systemone_provider(
     *,
     provider_id: str,
     usage_recorder: Any = None,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
     """POST directly to an AstrBot HTTP SystemOneDecisionProvider so 2-decimal rounded probabilities validate cleanly."""
     model = _provider_model(provider)
@@ -336,6 +340,8 @@ async def _post_http_systemone_provider(
         inst = json.dumps(raw_inst, ensure_ascii=False, separators=(",", ":")) if isinstance(raw_inst, dict) else (" ".join(str(raw_inst or "").split()) or str(qid))
         norm_qs[qid] = {**spec, "instructions": inst}
     payload = {"model": model, "state": state, "questions": norm_qs}
+    if images:
+        payload["images"] = images
 
     started = time.perf_counter()
     resp = await provider.client.post(provider.base_url, json=payload)
@@ -352,6 +358,8 @@ async def _post_http_systemone_provider(
     body = await _maybe_await(resp.json())
     if not isinstance(body, Mapping) or not isinstance(body.get("answers"), Mapping):
         raise ValueError("System One HTTP response missing 'answers' mapping.")
+    if images:
+        parse_decision_answers(json.dumps({"answers": body["answers"]}, ensure_ascii=False), questions)
 
     usage = body.get("usage")
     _record_decision_usage(
@@ -491,6 +499,8 @@ class HostJevEvaluator:
     async def __call__(
         self, state: dict[str, Any], questions: dict[str, dict[str, Any]], *,
         invoke: Callable[[str, Callable[[], Awaitable[Any]], Any], Awaitable[Any]] | None = None,
+        images: list | None = None,
+        timeout: float = 6.0,
     ) -> dict[str, Any] | None:
         configured_pid = self.provider_id().strip()
         resolved_pid, provider = resolve_decision_provider(self.context, configured_pid)
@@ -529,6 +539,17 @@ class HostJevEvaluator:
             return None
         started = None
 
+        async def visual_request():
+            sources, thumbnails = await asyncio.wait_for(prepare_images(images), timeout=1.8)
+            if not thumbnails:
+                return None
+            answers = await _post_http_systemone_provider(
+                provider, {**safe_state, "image_sources": sources}, questions,
+                provider_id=resolved_pid, usage_recorder=usage_recorder, images=thumbnails,
+            )
+            logger.debug("Jev visual decision completed (%d images)", len(thumbnails))
+            return answers
+
         async def request() -> dict[str, Any] | None:
             nonlocal started
             started = time.perf_counter()
@@ -539,6 +560,15 @@ class HostJevEvaluator:
                     return raw["answers"]
                 return raw if isinstance(raw, dict) else None
             if http:
+                if (images and model.lower().startswith("jev-multimodal")
+                        and local_url(provider.base_url, urlsplit(provider.base_url).port,
+                                      paths=("/v1/systemone", "/systemone"), schemes=("http", "https"))):
+                    try:
+                        answers = await asyncio.wait_for(visual_request(), timeout=timeout * 0.75)
+                        if answers is not None:
+                            return answers
+                    except Exception as exc:
+                        logger.debug("Jev falling back to text (%s)", type(exc).__name__)
                 return await _post_http_systemone_provider(
                     provider, safe_state, questions, provider_id=resolved_pid, usage_recorder=usage_recorder
                 )

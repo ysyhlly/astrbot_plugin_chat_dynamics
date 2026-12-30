@@ -32,6 +32,8 @@ from ..defaults import (
 )
 from ..models import DecisionInput, ParticipationDecision
 from .graph import unwrap_fenced_json
+from .recipient_candidates import addresses_room
+from .topic_state import ending
 
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*"), r"\1[REDACTED]"),
@@ -42,8 +44,11 @@ _SECRET_PATTERNS = (
     ),
 )
 
-_IMAGE_TAG_RE = re.compile(r"\[图片[^\]]*\]")
+_IMAGE_TAG_RE = re.compile(r"\[(?:图片|表情|动画表情|贴纸|视频|语音|文件|合并转发)[^\]]*\]")
+_OPEN_QUESTION = re.compile(r"[?？]|求助|请教|求推荐|有没有人|有谁|怎么|为何|为什么|咋办|(?:吗|呢)[啊呀~～。！!]*$")
 _SPEAKER_PREFIX_RE = re.compile(r"(?m)^\[[^\]]{1,32}\]:\s*")
+_LEGACY_TIMING_SUMMARY = re.compile(r"^近\d+次发言误插话/冷场率 [^｜]*｜?")
+_FEEDBACK_FIELDS = frozenset({"ambient_feedback", "timing_miss_rate", "timing_miss_count", "cold_room_rate", "cold_room_count"})
 _TRIVIAL_AMBIENT_RE = re.compile(
     r"^(?:嗯+|哦+|啊+|哈+|6+|ok|好的|行|收到|笑死|确实|对+|草+|\+1|[~～?？!！.\s]+)$",
     re.IGNORECASE,
@@ -53,9 +58,13 @@ __all__ = [
     "build_decision_questions",
     "build_decision_state",
     "clean_ambient_text",
+    "directed_elsewhere",
+    "is_public_turn",
     "is_substantive_ambient_text",
     "map_answers_to_decision",
     "parse_decision_answers",
+    "peer_decision",
+    "public_invitation",
     "sanitize_error_detail",
 ]
 
@@ -72,7 +81,64 @@ def is_substantive_ambient_text(text: str, *, min_chars: int = 4) -> bool:
     clean = clean_ambient_text(text)
     if len(clean) < max(1, int(min_chars)):
         return False
-    return _TRIVIAL_AMBIENT_RE.match(clean) is None
+    return any(not _TRIVIAL_AMBIENT_RE.fullmatch(word) for word in clean.split())
+
+
+def directed_elsewhere(inp: DecisionInput) -> bool:
+    """Treat platform anchors and corroborated peer answers as stronger than a participation vote."""
+    route = inp.routing
+    if inp.is_private or inp.explicit_mention or inp.explicit_reply_to_bot:
+        return False
+    if route.explicit_mention or route.explicit_reply_to_bot:
+        return False
+    if inp.metadata.get("mentioned_ids") or route.reason in {"rule_peer_vocative", "rule_explicit_mention"}:
+        return True
+    author = inp.metadata.get("reply_to_sender_id") or inp.metadata.get("reply_sender_id")
+    if author and str(author) != inp.user_id:
+        return True
+    if route.bot_is_addressee or not route.addressee_ids:
+        return False
+    if route.reason in {"rule_recent_peer_exchange", "recipient_pair"}:
+        return False
+    if route.reason == "rule_explicit_quote" or route.addressee_confidence >= 0.85:
+        return True
+    recipient = route.trace.get("recipient") or {}
+    return bool(route.reason in {"recipient_exchange", "recipient_answer"} and isinstance(recipient, dict)
+                and recipient.get("evidence"))
+
+
+def peer_decision(inp: DecisionInput) -> ParticipationDecision | None:
+    if not directed_elsewhere(inp):
+        return None
+    return ParticipationDecision(
+        False, "ignore", "observing", "brief", "other_recipient",
+        inp.routing.addressee_confidence or 1.0, 0.0, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
+    )
+
+
+def public_invitation(inp: DecisionInput) -> bool:
+    """A public question, invitation or a current match to a declared interest."""
+    text = clean_ambient_text(inp.text)
+    return bool(addresses_room(text) or _OPEN_QUESTION.search(text) or inp.context_blocks.get("agency"))
+
+
+def is_public_turn(inp: DecisionInput) -> bool:
+    """Only ordinary group topics can build up or receive an ambient adjustment."""
+    route = inp.routing
+    if (inp.is_private or inp.presence_knob not in {"sensible", "lively"} or inp.explicit_mention
+            or inp.explicit_reply_to_bot or inp.vocative_mention or inp.ongoing_bot_thread or route.bot_is_addressee
+            or route.explicit_mention or route.explicit_reply_to_bot or route.ongoing_bot_thread or route.vocative_mention):
+        return False
+    if route.reason == "recipient_self" or route.trace.get("quote") or route.trace.get("at_all"):
+        return False
+    if any(inp.metadata.get(k) for k in ("at_all", "mentioned_ids", "reply_to_id", "reply_to_sender_id",
+                                         "reply_sender_id", "reply_to_text", "reply_text")):
+        return False
+    if route.addressee_ids and route.reason not in {"recipient_pair", "rule_recent_peer_exchange"}:
+        return False
+    if route.addressee_ids and not public_invitation(inp):
+        return False
+    return is_substantive_ambient_text(inp.text) and not ending(clean_ambient_text(inp.text))
 
 
 def sanitize_error_detail(exc: BaseException, *, max_len: int = 240) -> str:
@@ -193,10 +259,19 @@ def build_decision_state(inp: DecisionInput, *, decision_prompt: str = DEFAULT_D
     merged_ctx: dict[str, Any] = {}
     if isinstance(inp.context_blocks, dict):
         for k, v in inp.context_blocks.items():
+            # Replay merges extra into context_blocks. Keep feedback in the audit record only,
+            # otherwise a single cold-room observation can be counted again by the model.
+            if k in _FEEDBACK_FIELDS:
+                continue
+            if k == "memory_signals" and isinstance(v, str):
+                v = _LEGACY_TIMING_SUMMARY.sub("", v)
+            if k in {"memory_signals", "rhythm_state"} and isinstance(v, dict):
+                v = {key: value for key, value in v.items() if key not in _FEEDBACK_FIELDS
+                     and key not in {"adaptive_join_delta", "join_delta", "conf_delta"}}
             if v is not None and v != "" and v != [] and v != {}:
                 merged_ctx[str(k)] = v
     if isinstance(inp.extra, dict):
-        for ek in ("timing_miss_rate", "familiarity", "steam_playing"):
+        for ek in ("familiarity", "steam_playing"):
             if (ev := inp.extra.get(ek)) is not None and ev != "" and ev != [] and ev != {} and ek not in merged_ctx:
                 merged_ctx[ek] = ev
     if merged_ctx:
@@ -282,12 +357,15 @@ def map_answers_to_decision(
     backend: str,
     join_floor: float | None = None,
     min_confidence: float | None = None,
+    global_join_floor: float | None = None,
     calibrated_ambient_enabled: bool = DEFAULT_CALIBRATED_AMBIENT_ENABLED,
     calibrated_ambient_lively_floor: float = DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR,
     calibrated_ambient_sensible_floor: float = DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR,
     calibrated_ambient_quote_penalty: float = DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY,
 ) -> ParticipationDecision:
     """Convert validated closed-vocabulary answers into a ParticipationDecision with policy floors."""
+    if peer := peer_decision(inp):
+        return peer
     thresholds = PRESENCE_THRESHOLDS.get(inp.presence_knob, PRESENCE_THRESHOLDS["sensible"])
     eff_join = (
         (thresholds["join_floor"] if not inp.explicit_reply_to_bot else min(DEFAULT_JOIN_FLOOR, 0.55))
@@ -331,33 +409,19 @@ def map_answers_to_decision(
     if reason not in REASONS:
         reason = "low_value_chatter"
 
-    raw_reason = reason
+    if reason in {"other_recipient", "boundary_or_sensitive"} and not (inp.is_private or inp.explicit_mention or inp.explicit_reply_to_bot):
+        action = "ignore"
     below = action != "ignore" and not (join_prob >= eff_join and action_conf >= eff_conf)
     should_reply = action != "ignore" and not below
     if not should_reply:
-        if calibrated_ambient_enabled and _eligible_for_calibrated_ambient(inp, raw_reason=raw_reason):
-            is_other_quote = inp.routing.reason == "rule_explicit_quote" and not inp.routing.bot_is_addressee
-            base_floor = (
-                float(calibrated_ambient_lively_floor)
-                if inp.presence_knob == "lively"
-                else float(calibrated_ambient_sensible_floor)
-            )
-            j_delta = float(getattr(inp, "homeostatic_join_delta", 0.0) or 0.0)
-            eff_cal_floor = max(0.15, min(0.55, base_floor + j_delta))
-            if is_other_quote:
-                eff_cal_floor = min(0.60, eff_cal_floor + max(0.0, float(calibrated_ambient_quote_penalty)))
-            if join_prob >= eff_cal_floor:
+        if calibrated_ambient_enabled and _eligible_for_calibrated_ambient(inp, answers, eff_conf):
+            base = calibrated_ambient_lively_floor if inp.presence_knob == "lively" else calibrated_ambient_sensible_floor
+            if join_prob >= _calibration_floor(inp, float(base), global_join_floor, join_floor):
+                # An ignore vote is evidence for silence, never confidence in sending a reply.
+                confidence = min(join_prob, float(answers["reason"]["confidence"])) if action == "ignore" else action_conf
                 return ParticipationDecision(
-                    should_reply=True,
-                    action="reply",
-                    state="casual",
-                    length="normal",
-                    reason="open_group_topic",
-                    confidence=max(action_conf, join_prob),
-                    join_probability=join_prob,
-                    target_msg_id=inp.msg_id,
-                    backend=f"{backend}:ambient_calibrated",
-                    goal=ACTION_GOALS_ZH["reply"],
+                    True, "reply", "casual", "normal", "open_group_topic", confidence, join_prob,
+                    inp.msg_id, f"{backend}:ambient_calibrated", ACTION_GOALS_ZH["reply"],
                 )
         if below:
             reason = "below_threshold"
@@ -378,20 +442,30 @@ def map_answers_to_decision(
     )
 
 
-def _eligible_for_calibrated_ambient(inp: DecisionInput, *, raw_reason: str) -> bool:
-    """Check strict safety guards before promoting an ambient turn via calibrated `join_prob`."""
-    if inp.is_private or inp.explicit_mention or inp.explicit_reply_to_bot or inp.vocative_mention:
+def _calibration_floor(inp: DecisionInput, base: float, global_join_floor: float | None, join_floor: float | None) -> float:
+    """Calculate the configured floor before pacing, independent of the strict floor's saturation."""
+    normal = PRESENCE_THRESHOLDS[inp.presence_knob]["join_floor"]
+    if global_join_floor is None:
+        # Standalone codec callers may supply only a strict floor.
+        shift = 0.0 if join_floor is None else join_floor - normal
+    else:
+        shift = global_join_floor - DEFAULT_JOIN_FLOOR
+    stricter = min(1.0, max(0.0, shift / (1.0 - DEFAULT_JOIN_FLOOR)))
+    configured = base + shift + stricter * max(0.0, normal - base)
+    return round(min(1.0, max(0.05, configured + inp.homeostatic_join_delta)), 6)
+
+
+def _eligible_for_calibrated_ambient(inp: DecisionInput, answers: dict[str, dict[str, Any]], min_conf: float) -> bool:
+    if not is_public_turn(inp):
         return False
-    if inp.presence_knob not in {"lively", "sensible"}:
+    reason = answers["reason"]["choice"]
+    action = answers["action"]["choice"]
+    confidence = float(answers["action"]["confidence"])
+    if action == "ignore":
+        # Only reconsider a contradictory vote when the public-topic signal is stronger.
+        public_conf = float(answers["reason"].get("confidence", 0.0))
+        return (reason == "open_group_topic" and confidence < 0.90 and public_conf > confidence
+                and public_conf >= max(0.65, min_conf))
+    if action not in {"reply", "clarify"} or confidence < min_conf:
         return False
-    if raw_reason == "boundary_or_sensitive":
-        return False
-    # A directed peer exchange isn't public chatter. Keep Jev's original outcome and normal thresholds.
-    if (inp.routing.reason.startswith("recipient_") and inp.routing.addressee_ids
-            and not inp.routing.bot_is_addressee):
-        return False
-    if inp.routing.reason == "rule_explicit_mention" and not inp.routing.bot_is_addressee:
-        return False
-    if inp.routing.reason == "rule_explicit_quote" and not inp.routing.bot_is_addressee:
-        return inp.presence_knob == "lively" and is_substantive_ambient_text(inp.text, min_chars=6)
-    return is_substantive_ambient_text(inp.text, min_chars=4)
+    return reason == "open_group_topic" or (reason in {"addressed_question", "addressed_request"} and public_invitation(inp))

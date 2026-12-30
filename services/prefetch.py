@@ -41,7 +41,7 @@ async def validate_memory(ctx: ReplyContext) -> bool:
     except Exception as exc:
         logger.warning("Memory source validation unavailable (%s)", type(exc).__name__)
     ctx.system_blocks[:] = [b for b in ctx.system_blocks if not b.startswith(_MEMORY_BLOCKS)]
-    for key in ("memory_hits", "memory_injected_ids", "injected_memory_ids", "_memory_sources",
+    for key in ("memory_hits", "memory_injected_ids", "injected_memory_ids", "memory_injected_evidence_ids", "_memory_sources",
                 "feedback_injected_case_ids", "feedback_injected_lesson_ids", "conversation_trace",
                 "shared_moment_event_id", "shared_moment_evidence_ids", "followup_cue_id", "_rl_rollout",
                 "comfort_history", "_address_pending"):

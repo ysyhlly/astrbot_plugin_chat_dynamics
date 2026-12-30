@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import scope
 from ..defaults import (
+    ACTION_GOALS_ZH,
     DEFAULT_BASE_THINKING_DELAY,
     DEFAULT_CHARS_PER_SECOND,
     DEFAULT_DEBOUNCE_MAX_CAP,
@@ -21,19 +22,15 @@ from ..defaults import (
     DEFAULT_MAX_REPLY_FRAGMENTS,
     DEFAULT_PRIVATE_DELAY_SCALE,
 )
-from ..models import (
-    DecisionInput,
-    GroupChatMode,
-    ParticipationDecision,
-    RoomTelemetrics,
-    coerce_decision,
-)
+from ..models import DecisionInput, GroupChatMode, ParticipationDecision, RoomTelemetrics, coerce_decision
 from ..sdk.config_schema import _coerce_bool
 from ..store.participation_archive import read_archive
 from ..store.session_store import ALLOWED_DECISION_LABELS
+from . import conversation, room_rhythm
 from . import snapshot_privacy as privacy
 from .debounce import DebounceBuffer, match_bot_call
 from .decider import private_boundary_decision
+from .decision_codec import peer_decision
 from .graph_review import review_state
 from .pacer import BuiltinPacer, StyleShaper, reply_rhythm
 from .replay_routing import bot_identity, normalize_anchors, override_anchors, replay_direction
@@ -231,25 +228,38 @@ def capture_decision_snapshot(
     )
 
 
+def _replay_ambient(inp: DecisionInput, config: dict[str, Any], *, direct: bool) -> str:
+    """Use only recorded counters. A missing interval says nothing about the last ambient reply."""
+    rhythm = inp.context_blocks.get("rhythm_state")
+    if not isinstance(rhythm, dict):
+        rhythm = {}
+    join, conf = rhythm.pop("join_delta", None), rhythm.pop("conf_delta", None)
+    if direct or inp.ongoing_bot_thread:
+        return ""
+    if config["homeostatic_pacing_enabled"] and inp.presence_knob != "ghost":
+        if type(join) in (int, float) and -0.12 <= join <= 0.20:
+            inp.homeostatic_join_delta = rhythm["join_delta"] = join
+        if type(conf) in (int, float) and -0.08 <= conf <= 0.10:
+            inp.homeostatic_conf_delta = rhythm["conf_delta"] = conf
+    elapsed = rhythm.get("seconds_since_ambient_reply")
+    count = rhythm.get("ambient_replies_last_min")
+    pending = rhythm.get("ambient_pending")
+    tier = "lively" if inp.presence_knob == "lively" else "sensible"
+    return room_rhythm.ambient_block_reason(
+        presence_knob=inp.presence_knob,
+        elapsed=elapsed if type(elapsed) in (int, float) and 0 <= elapsed < float("inf") else None,
+        recent_count=count if type(count) is int and count >= 0 else 0,
+        pending=pending if type(pending) is int and pending > 0 else 0,
+        cooldown=config["ambient_cooldown_seconds"], budget=config[f"ambient_budget_per_minute_{tier}"],
+    )
+
+
 async def _evaluate_side(
-    scheduler: CoreDialogueScheduler,
-    *,
-    cfg_map: dict[str, Any],
-    text: str,
-    umo: str,
-    user_id: str,
-    sender_name: str,
-    mode: GroupChatMode,
-    tm: RoomTelemetrics,
-    history: list[dict[str, Any]],
-    bot_id: str,
-    group_id: str,
-    is_private: bool,
-    sample_reply: str,
-    rebuild: bool = False,
-    reply_meta: dict[str, Any] | None = None,
-    plugin_blocks: dict[str, Any] | None = None,
-    stored_route: dict[str, Any] | None = None,
+    scheduler: CoreDialogueScheduler, *, cfg_map: dict[str, Any], text: str, umo: str,
+    user_id: str, sender_name: str, mode: GroupChatMode, tm: RoomTelemetrics,
+    history: list[dict[str, Any]], bot_id: str, group_id: str, is_private: bool, sample_reply: str,
+    rebuild: bool = False, reply_meta: dict[str, Any] | None = None,
+    plugin_blocks: dict[str, Any] | None = None, stored_route: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     presence = str(cfg_map.get("presence_knob") or "sensible").strip().lower()
     if presence not in {"ghost", "sensible", "lively"}:
@@ -259,52 +269,41 @@ async def _evaluate_side(
     sess = scheduler._sessions.get(umo)
     meta = deepcopy(reply_meta or {})
 
-    routing = replay_direction(
-        meta, stored_route, bot=bot_id, names=bot_names, text=text, rebuild=rebuild,
-    )
-    explicit_mention = routing.explicit_mention
-    explicit_reply_to_bot = routing.explicit_reply_to_bot
-    ctx_blocks = deepcopy(plugin_blocks) if isinstance(plugin_blocks, dict) else {}
+    routing = replay_direction(meta, stored_route, bot=bot_id, names=bot_names, text=text, rebuild=rebuild)
+    is_direct_tail = routing.explicit_mention or routing.explicit_reply_to_bot or routing.vocative_mention or is_private
+    ctx_blocks = deepcopy(plugin_blocks or {})
     inp = DecisionInput(
-        umo=umo,
-        group_id=group_id,
-        user_id=user_id,
-        sender_name=sender_name or user_id,
-        text=text,
-        msg_id="replay_msg",
-        persona_id=str(meta.pop("_historical_persona", "")) or (sess.persona_id if sess is not None else ""),
-        vibe_mode=mode,
-        telemetrics=deepcopy(tm),
-        routing=routing,
-        recent_history=deepcopy(history),
-        explicit_mention=explicit_mention,
-        explicit_reply_to_bot=explicit_reply_to_bot,
-        vocative_mention=routing.vocative_mention,
-        ongoing_bot_thread=routing.ongoing_bot_thread,
-        is_private=is_private,
-        presence_knob=presence,
-        bot_names=bot_names,
-        metadata=meta,
-        context_blocks=ctx_blocks,
-        extra=dict(ctx_blocks),
+        umo=umo, group_id=group_id, user_id=user_id, sender_name=sender_name or user_id,
+        text=text, msg_id=meta.pop("_historical_msg_id", "replay_msg"), is_private=is_private,
+        persona_id=meta.pop("_historical_persona", sess.persona_id if sess is not None else ""),
+        vibe_mode=mode, telemetrics=deepcopy(tm), routing=routing, recent_history=deepcopy(history),
+        explicit_mention=routing.explicit_mention, explicit_reply_to_bot=routing.explicit_reply_to_bot,
+        vocative_mention=routing.vocative_mention, ongoing_bot_thread=routing.ongoing_bot_thread,
+        presence_knob=presence, bot_names=bot_names, metadata=meta,
+        context_blocks=ctx_blocks, extra=dict(ctx_blocks),
     )
-    temp_decider = scheduler.decider.for_replay(cfg_map)
+    block = _replay_ambient(inp, cfg_map, direct=is_direct_tail)
     decision = private_boundary_decision(inp.text, inp.msg_id) if inp.is_private else None
+    decision = decision or peer_decision(inp)
     if decision is None:
+        temp_decider = scheduler.decider.for_replay(cfg_map)
         decision = await scheduler._invoke_slot(
             "chat.decider", lambda handler: handler(deepcopy(inp)), lambda raw: coerce_decision(raw, inp.msg_id),
             lambda: temp_decider(inp),
         )
     dec_dict = decision.to_dict()
+    block = block or conversation.keep_quiet(inp, decision, cfg_map)
+    if block and decision.should_reply:
+        dec_dict.update(should_reply=False, action="ignore", state="observing", reason=block,
+                        goal=ACTION_GOALS_ZH["ignore"], wait_for_completion=False)
 
-    is_direct_tail = explicit_mention or explicit_reply_to_bot or routing.vocative_mention or is_private
     base = float(cfg_map.get("_base_debounce", cfg_map.get("debounce_seconds", DEFAULT_DEBOUNCE_SECONDS)))
     extended = float(cfg_map.get("debounce_extended_cooldown", DEFAULT_EXTENDED_COOLDOWN))
     buffer = DebounceBuffer(base_cooldown=base, extended_cooldown=extended if extended > base else base + 1.5,
                             direct_tail_seconds=float(cfg_map.get("direct_tail_seconds", DEFAULT_DIRECT_TAIL_SECONDS)),
                             max_cap=float(cfg_map.get("debounce_max_cap", DEFAULT_DEBOUNCE_MAX_CAP)))
     call = match_bot_call(text, bot_names) if routing.vocative_mention else ""
-    clause = buffer.addressed_clause(text, call, explicit_mention)
+    clause = buffer.addressed_clause(text, call, routing.explicit_mention)
     incomplete = buffer.detector.is_incomplete(text) or (is_direct_tail and buffer.detector.is_incomplete(clause))
     debounce_s = buffer.planned_wait(text, direct=is_direct_tail, incomplete=incomplete, bot_call=call, clause=clause,
                                     base_cooldown=cfg_map.get("debounce_seconds"))
@@ -385,7 +384,7 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
     snapshot: dict[str, Any] | None = None
     from_historical = False
     base_reply_meta: dict[str, Any] = {}
-    plugin_blocks: dict[str, Any] = {}
+    plugin_blocks: dict[str, Any] | None = None
     history: list[dict[str, Any]] | None = None
     mode: GroupChatMode | None = None
     tm: RoomTelemetrics | None = None
@@ -412,20 +411,20 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
             tm = RoomTelemetrics(mpm=float(snap_row.get("mpm") or 0.0), sample_size=max(1, len(history)))
             explicit_mention = bool(snap_row.get("explicit_mention", False))
             explicit_reply = bool(snap_row.get("explicit_reply_to_bot", False))
-            plugin_blocks = dict(snap_row.get("plugin_decision_blocks") or {})
+            blocks = snap_row.get("plugin_decision_blocks")
+            plugin_blocks = blocks if isinstance(blocks, dict) else {}
             graph = (snap_row.get("decision_json") or {}).get("graph") or {}
             base_reply_meta = {
-                "_historical_persona": graph.get("persona_id", ""),
+                "_historical_persona": str(graph.get("persona_id") or ""),
+                "_historical_msg_id": str(snap_row.get("msg_id") or "replay_msg"),
                 "at_all": bool(graph.get("at_all")),
                 "reply_to_id": str(snap_row.get("reply_to_id") or ""),
-                "reply_to_sender_id": str(snap_row.get("reply_to_sender_id") or ""),
-                "reply_sender_id": str(snap_row.get("reply_to_sender_id") or ""),
-                "reply_to_sender_name": str(snap_row.get("reply_to_sender_name") or ""),
-                "reply_sender_name": str(snap_row.get("reply_to_sender_name") or ""),
-                "reply_to_text": str(snap_row.get("reply_to_text") or ""),
-                "reply_text": str(snap_row.get("reply_to_text") or ""),
                 "mentioned_ids": list(snap_row.get("mentioned_ids") or ()),
             }
+            for field in ("sender_id", "sender_name", "text"):
+                base_reply_meta[f"reply_to_{field}"] = base_reply_meta[f"reply_{field}"] = str(snap_row.get(f"reply_to_{field}") or "")
+            if isinstance(graph.get("speaker_ids"), list):
+                base_reply_meta["speaker_ids"] = graph["speaker_ids"]
         elif not text:
             row = scheduler.store.fetchone("SELECT * FROM decision_log WHERE id = ?", (did,))
             if row is None:
@@ -455,10 +454,7 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
             for n in (sess.dag.get_recent_nodes(8) if sess else ())
         ]
 
-    sample_reply = str(
-        payload.get("sample_reply")
-        or "收到啦，这边刚看了一下上下文。我觉得这个方向挺靠谱的，晚点我们再补一下细节就好。"
-    ).strip()
+    sample_reply = str(payload.get("sample_reply") or "收到啦，这边刚看了一下上下文。我觉得这个方向挺靠谱的，晚点我们再补一下细节就好。").strip()
     group_id, is_private = _replay_scope(scheduler, umo, sess)
     current_cfg = load_full_core_config(scheduler)
     base_debounce = current_cfg["debounce_seconds"]
@@ -475,9 +471,12 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
     bot_id = bot_identity(snapshot or {}, sess)
     normalize_anchors(base_reply_meta, bot_id, explicit_mention, explicit_reply)
     draft_meta, rebuild = override_anchors(base_reply_meta, overrides, bot_id)
-    stored_route = ((snapshot or {}).get("decision_json") or {}).get("routing")
+    recorded = (snapshot or {}).get("decision_json") or {}
+    stored_route = recorded.get("routing")
     if snapshot and (text != snapshot.get("trigger_text") or umo != snapshot.get("umo")):
         stored_route = None
+    if stored_route and not is_private:
+        stored_route = {**stored_route, "recipient": (recorded.get("graph") or {}).get("recipient")}
     common = dict(
         text=text, umo=umo, group_id=group_id, is_private=is_private, user_id=user_id, sender_name=sender_name,
         tm=tm, history=history, bot_id=bot_id, sample_reply=sample_reply, plugin_blocks=plugin_blocks,

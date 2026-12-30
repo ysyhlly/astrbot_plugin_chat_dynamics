@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 import uuid
@@ -375,6 +376,12 @@ async def dispatch_proactive_outreach(
     from .reply_output import public_text
 
     extra_meta = dict(metadata) if isinstance(metadata, dict) else {}
+    # Capture the scheduler's intent before draft middleware can alter metadata.
+    trigger = extra_meta.get("autonomy_trigger")
+    if trigger is None and reason in {"autonomy:musing", "autonomy:discussion"}:
+        trigger = "scheduled"  # Legacy opener metadata predates trigger attribution.
+    automatic = extra_meta.get("autonomy") and reason.startswith("autonomy:") and trigger in ("scheduled", "postscript")
+    continuation = bool(trigger == "postscript" or extra_meta.get("postscript") or extra_meta.get("followup_cue_id"))
     base_meta = {**extra_meta, "proactive": True, "reason": reason}
     clean = public_text(text).strip()
     if text and text.strip() and not clean:
@@ -429,14 +436,8 @@ async def dispatch_proactive_outreach(
     if not hourly_quota_left(scheduler, umo, now):
         return {"sent": False, "reason": "hourly_quota_exceeded"}
     mode = scheduler.vibe.get_mode(umo, now=now)
-    draft = ReplyDraft(
-        umo=umo,
-        group_id=gid,
-        persona_id=persona_id or sess.persona_id,
-        text=clean,
-        attachments=list(clean_attachments),
-        metadata=base_meta,
-    )
+    draft = ReplyDraft(umo=umo, group_id=gid, persona_id=persona_id or sess.persona_id, text=clean,
+                       attachments=list(clean_attachments), metadata=base_meta)
     draft = await scheduler.hub.bus.run_middleware("after_reply_draft", draft)
     draft.text = scheduler.pacer.style_shaper.clean_media_placeholders(public_text(draft.text))
     if draft.suppress or (not draft.text.strip() and not draft.attachments):
@@ -482,40 +483,53 @@ async def dispatch_proactive_outreach(
         return {"sent": False, "reason": "sender_unavailable"}
 
     reservation = OutreachReservation(scheduler, umo)
-    interrupted = False
-    dispatch_started = False
+    interrupted = dispatch_started = False
+    release_ambient: Callable[[], None] | None = None
+    blocked_reason = ""
 
     def _confirmed(timestamp: float) -> None:
         first_sent.append(timestamp)
+        # This runs once even if pacing is cancelled after the first bubble.
+        if automatic and (draft.persona_id or "default") == (stamp.persona_id or "default"):
+            try:
+                if same_origin():
+                    scheduler.room_budget.record_bot_reply(umo, now=timestamp, is_ambient=not continuation)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Outreach rhythm update failed (%s)", type(exc).__name__)
+        if release_ambient:
+            release_ambient()
         reservation.finish(timestamp)
 
     async def _admitted() -> bool:
-        nonlocal interrupted, dispatch_started
+        nonlocal interrupted, dispatch_started, release_ambient, blocked_reason
         with reservation.rechecking():
             interrupted = before_segment is not None and not await before_segment()
         interrupted = (interrupted or not autonomy_allowed() or not same_origin() or sess.cooldown_until > time.time()
                        or not scheduler.config.is_scope_enabled(gid, is_private=is_private, umo=umo)
                        or scheduler.is_shadow_mode_for(gid, umo=umo))
-        # Once any segment passes this gate, a missing receipt cannot prove
-        # the message never reached the platform.
+        # Reserve once after asynchronous checks. Later bubbles belong to the admitted turn.
+        if automatic and not continuation and not interrupted and not dispatch_started:
+            if (draft.persona_id or "default") != (stamp.persona_id or "default"):
+                interrupted = True
+                return False
+            budget = scheduler.room_budget
+            budget.bind_split_session(umo, group_id=gid, bot_id=stamp.bot_id, persona_id=stamp.persona_id)
+            profile = scope.profile(scheduler.get_group_profiles(), gid, umo)[0]
+            presence = profile.get("presence_knob") or scheduler.config.presence_knob
+            allowed, blocked_reason = budget.check_ambient_allowed(umo, presence_knob=presence)
+            if not allowed:
+                return False
+            release_ambient = budget.reserve_ambient(umo)
         if not interrupted:
             dispatch_started = True
         return not interrupted
 
     async def _deliver() -> None:
         delivered_texts, _ = await deliver_paced_segments(
-            scheduler,
-            umo=umo,
-            group_id=gid,
-            plan=plan,
-            attachments=draft.attachments,
-            base_meta=base_meta,
-            is_private=is_private,
-            before_segment=_admitted,
-            on_first_send=_confirmed,
-            on_dispatch_cancelled=reservation.abandon,
-            sent_attachments_out=sent_attachments,
-            platform_msg_ids_out=platform_ids,
+            scheduler, umo=umo, group_id=gid, plan=plan, attachments=draft.attachments,
+            base_meta=base_meta, is_private=is_private, before_segment=_admitted,
+            on_first_send=_confirmed, on_dispatch_cancelled=reservation.abandon,
+            sent_attachments_out=sent_attachments, platform_msg_ids_out=platform_ids,
         )
         sent_segments.extend(delivered_texts)
 
@@ -536,9 +550,11 @@ async def dispatch_proactive_outreach(
         reservation.abandon()
         raise
     finally:
+        if release_ambient:
+            release_ambient()
         reservation.finish()
     if not first_sent or not (sent_segments or sent_attachments):
-        result = {"sent": False, "reason": "delivery_interrupted" if interrupted else "no_delivery"}
+        result = {"sent": False, "reason": blocked_reason or ("delivery_interrupted" if interrupted else "no_delivery")}
         if reason == "group_affairs":
             result["dispatch_started"] = dispatch_started
         return result

@@ -3,6 +3,6 @@
 from __future__ import annotations
 
 PLUGIN_ID = "chat_dynamics"
-PLUGIN_VERSION = "2.6.3"
+PLUGIN_VERSION = "2.7.0"
 
 __all__ = ["PLUGIN_ID", "PLUGIN_VERSION"]

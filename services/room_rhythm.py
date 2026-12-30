@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import re
-import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Any
 
-from ..defaults import DEFAULT_AMBIENT_COOLDOWN_SECONDS
 from ..models import DebounceItem, DebounceResult
-from .graph_identity import match_bot_call, quote_author
-from .recipient_candidates import called_peer, is_text, recent
+from .graph_identity import ALL, match_bot_call, quote_author
+from .recipient_candidates import Result, is_text, recent, speech_direction
+from .room_budget import RoomBudgetTracker, ambient_block_reason
 
 __all__ = [
     "BatchPlan",
     "RoomBudgetTracker",
     "SINGLE_POINT_BATCH_PROMPT_ZH",
+    "ambient_block_reason",
     "plan_batch_turn",
     "plan_batch_turns",
 ]
@@ -29,18 +29,6 @@ _TRIVIAL_ITEM_RE = re.compile(
     r"^(?:\[图片\]|嗯+|哦+|啊+|哈+|6+|ok|好的|行|收到|笑死|确实|对+|草+|\+1|[~～?？!！.\s]+)$",
     re.IGNORECASE,
 )
-_WORLD_SUPPRESS_CUES = ("sleeping", "sleep", "asleep", "熟睡", "入睡", "睡觉", "睡眠", "勿扰")
-_WORLD_BOOL_SUPPRESS_KEYS = frozenset({"sleeping", "is_sleeping", "dnd", "do_not_disturb"})
-_MAX_TRACKED_ROOMS = 512
-_RECENT_REPLY_TIGHTEN_WINDOW = 45.0
-_RECENT_REPLY_JOIN_DELTA = 0.08
-_RECENT_REPLY_CONF_DELTA = 0.04
-_MAX_SILENCE_JOIN_RELAX = -0.12
-_MAX_SILENCE_CONF_RELAX = -0.08
-_FEEDBACK_WINDOW_SECONDS = 1800.0
-_MAX_FEEDBACK_JOIN_DELTA = 0.18
-_MAX_TOTAL_JOIN_DELTA = 0.20
-_MAX_TOTAL_CONF_DELTA = 0.10
 
 
 @dataclass(slots=True)
@@ -104,21 +92,58 @@ def _is_broadcast(item: DebounceItem, dag: Any) -> bool:
     return bool((getattr(node, "metadata", None) or {}).get("at_all"))
 
 
+def spoken_direction(dag, node, bot_id: str, bot_names: tuple[str, ...]) -> Result | None:
+    """Read only the sender's own words, including a caption on an ordinary image."""
+    if not node or node.is_bot or node.user_id in ("", bot_id) or not callable(getattr(dag, "get_recent_nodes", None)):
+        return None
+    if node.metadata.get("image_attachments") or "[图片]" in node.text:
+        node = replace(
+            node, text=node.text.replace("[图片]", " ").strip(), metadata={**node.metadata, "image_attachments": []},
+        )
+    if not is_text(node):
+        return None
+    return speech_direction(node, recent(dag, node, set()), bot_id, bot_names)
+
+
 def calls_peer(dag, node, bot_id: str, bot_names: tuple[str, ...]) -> bool:
     """Share the recipient router's unique, recent display name check before a claim."""
-    return bool(node and is_text(node) and callable(getattr(dag, "get_recent_nodes", None))
-                and called_peer(node.text.strip(), [node, *recent(dag, node, set())], node.user_id, bot_id, bot_names))
+    direction = spoken_direction(dag, node, bot_id, bot_names)
+    return bool(direction and direction.source == "peer_call")
 
 
-def _addresses_other_human(item: DebounceItem, *, bot_id: str, dag: Any, bot_names=(), own_ids=()) -> bool:
-    if (item.mentioned_users or _is_broadcast(item, dag)) and (not bot_id or bot_id not in item.mentioned_users):
-        return True
-    quoted, reply_sender = _reply_sender_from_dag(item, dag)
-    author = reply_sender or getattr(quoted, "user_id", "")
-    if author and author != bot_id and (author != item.user_id or item.reply_to_id not in own_ids):
-        return True
-    node = getattr(dag, "nodes", {}).get(item.msg_id)
-    return calls_peer(dag, node, bot_id, bot_names)
+def _peer_fragments(
+    items: list[DebounceItem], anchors: list[DebounceItem], *, bot_id: str, bot_names: tuple[str, ...], dag: Any,
+) -> tuple[list[DebounceItem], set[int]]:
+    """Track an exchange only inside this window. An explicit new audience ends a speaker's tail."""
+    anchor_ids = {id(it) for it in anchors}
+    participants = set()
+    directed, background = [], set()
+    for item in items:
+        uid = item.user_id
+        targets = {u for u in item.mentioned_users if u and u not in (uid, bot_id) and u.casefold() not in ALL}
+        if id(item) in anchor_ids or (not targets and (_is_broadcast(item, dag) or item.mentioned_users)):
+            participants.discard(uid)
+            continue
+        if not targets:
+            quoted, sender = _reply_sender_from_dag(item, dag)
+            author = sender or getattr(quoted, "user_id", "")
+            if author and author not in (uid, bot_id):
+                targets.add(author)
+            elif not item.reply_to_id and not author:
+                node = getattr(dag, "nodes", {}).get(item.msg_id)
+                direction = spoken_direction(dag, node, bot_id, bot_names)
+                if direction and direction.kind == "room":
+                    participants.discard(uid)
+                elif direction and direction.source == "peer_call":
+                    targets.update(direction.targets)
+        if targets:
+            directed.append(item)
+            participants.update(targets)
+            if uid:
+                participants.add(uid)
+        if targets or uid in participants:
+            background.add(id(item))
+    return directed, background
 
 
 def _is_vocative_item(item: DebounceItem, *, bot_names: tuple[str, ...]) -> bool:
@@ -142,20 +167,21 @@ def _pick_primary_item(candidates: list[DebounceItem], *, fallback: list[Debounc
 
 
 def _partition_anchored(
-    items: list[DebounceItem], anchors: list[DebounceItem], *, bot_id: str, dag: Any, bot_names: tuple[str, ...]
+    items: list[DebounceItem], anchors: list[DebounceItem], *, dag: Any, peer_ids: set[int]
 ) -> tuple[list[DebounceItem], list[DebounceItem], DebounceItem]:
     anchor_ids = {id(it) for it in anchors}
     anchor_speakers = {it.user_id for it in anchors if it.user_id}
     if anchor_speakers:
         own_ids = {it.msg_id for it in items if it.msg_id and it.user_id in anchor_speakers}
-        target_items = [
-            it
-            for it in items
-            if id(it) in anchor_ids
-            or (it.user_id in anchor_speakers and not _addresses_other_human(
-                it, bot_id=bot_id, dag=dag, bot_names=bot_names, own_ids=own_ids,
-            ))
-        ]
+        target_items = []
+        for it in items:
+            if id(it) in anchor_ids:
+                target_items.append(it)
+            elif it.user_id in anchor_speakers and id(it) not in peer_ids and not _is_broadcast(it, dag):
+                quoted, sender = _reply_sender_from_dag(it, dag)
+                author = sender or getattr(quoted, "user_id", "")
+                if not it.mentioned_users and (not author or (author == it.user_id and it.reply_to_id in own_ids)):
+                    target_items.append(it)
     else:
         target_items = list(items)
     target_id_set = {id(it) for it in target_items}
@@ -173,7 +199,7 @@ def _build_batch_plan(
     has_direct_anchor: bool,
     split_multi_direct: bool = False,
 ) -> BatchPlan:
-    consolidated_text = _format_target_text(target_items) or fallback_text
+    consolidated_text = _format_target_text(target_items) or (primary_item.text if background_items else fallback_text)
     image_attachments: list[dict[str, Any]] = []
     for it in target_items:
         if it.image_attachments:
@@ -246,8 +272,13 @@ def plan_batch_turns(
         for it in items
         if id(it) in explicit_ids
         or (not it.reply_to_id and not it.mentioned_users and not _is_broadcast(it, dag)
+            and not _reply_sender_from_dag(it, dag)[1]
             and _is_vocative_item(it, bot_names=bot_names))
     ]
+
+    directed, peer_ids = [], set()
+    if len(items) > 1 and not getattr(turn.metadata.get("_session_stamp"), "is_private", False):
+        directed, peer_ids = _peer_fragments(items, anchors, bot_id=bot_id, bot_names=bot_names, dag=dag)
 
     if anchors:
         ordered_speakers = list(dict.fromkeys(it.user_id for it in anchors if it.user_id))
@@ -256,7 +287,7 @@ def plan_batch_turns(
             for speaker in ordered_speakers:
                 sp_anchors = [it for it in anchors if it.user_id == speaker]
                 target_items, background_items, primary_item = _partition_anchored(
-                    items, sp_anchors, bot_id=bot_id, dag=dag, bot_names=bot_names
+                    items, sp_anchors, dag=dag, peer_ids=peer_ids
                 )
                 plans.append(
                     _build_batch_plan(
@@ -271,7 +302,7 @@ def plan_batch_turns(
                 )
             return plans
         target_items, background_items, primary_item = _partition_anchored(
-            items, anchors, bot_id=bot_id, dag=dag, bot_names=bot_names,
+            items, anchors, dag=dag, peer_ids=peer_ids,
         )
         return [
             _build_batch_plan(
@@ -284,7 +315,12 @@ def plan_batch_turns(
             )
         ]
 
-    target_items, background_items = list(items), []
+    target_items = [it for it in items if id(it) not in peer_ids]
+    if directed and not any(not _is_trivial_item(it) for it in target_items):
+        # Preserve one original recipient for the decision, never a manufactured joint audience.
+        target_items = [_pick_primary_item(directed, fallback=directed)]
+    target_ids = {id(it) for it in target_items}
+    background_items = [it for it in items if id(it) not in target_ids]
     unique_speakers = list(dict.fromkeys(it.user_id.strip() for it in target_items if (it.user_id or "").strip()))
     multi_speaker_ambient = len(unique_speakers) > 1
     primary_item = _pick_primary_item(target_items, fallback=target_items)
@@ -309,249 +345,3 @@ def plan_batch_turn(
 ) -> BatchPlan:
     """Partition a flushed batch into anchored target items vs background context."""
     return plan_batch_turns(turn, bot_id=bot_id, bot_names=bot_names, dag=dag)[0]
-
-
-def _is_world_sleeping_or_busy(world_state: Any) -> bool:
-    """Detect sleeping/busy hints from world_state values (never from dict keys)."""
-    if world_state is None:
-        return False
-    if isinstance(world_state, str):
-        low = world_state.lower()
-        return any(cue in low for cue in _WORLD_SUPPRESS_CUES)
-    if isinstance(world_state, dict):
-        for k, v in world_state.items():
-            if isinstance(k, str) and k.lower() in _WORLD_BOOL_SUPPRESS_KEYS and v is True:
-                return True
-            if _is_world_sleeping_or_busy(v):
-                return True
-        return False
-    if isinstance(world_state, (list, tuple, set)):
-        return any(_is_world_sleeping_or_busy(elem) for elem in world_state)
-    return False
-
-
-@dataclass(slots=True)
-class _RoomRhythmState:
-    last_bot_reply_at: float = 0.0
-    last_ambient_reply_at: float = 0.0
-    ambient_reply_times: list[float] = field(default_factory=list)
-    ambient_skip_times: list[float] = field(default_factory=list)
-    barge_in_times: list[float] = field(default_factory=list)
-    turns_since_bot_reply: int = 0
-    first_human_turn_at: float = 0.0
-    last_human_turn_at: float = 0.0
-
-
-class RoomBudgetTracker:
-    """Per-UMO ambient cooldown, per-minute ambient budget, and homeostatic pacing."""
-
-    def __init__(
-        self,
-        *,
-        ambient_cooldown_seconds: float = DEFAULT_AMBIENT_COOLDOWN_SECONDS,
-        budget_sensible: int = 2,
-        budget_lively: int = 4,
-        homeostatic_enabled: bool = True,
-        silence_relax_seconds: float = 360.0,
-        silence_relax_turns: int = 12,
-    ) -> None:
-        self.ambient_cooldown_seconds = max(0.0, float(ambient_cooldown_seconds))
-        self.budget_sensible = max(0, int(budget_sensible))
-        self.budget_lively = max(0, int(budget_lively))
-        self.homeostatic_enabled = bool(homeostatic_enabled)
-        self.silence_relax_seconds = max(30.0, float(silence_relax_seconds))
-        self.silence_relax_turns = max(1, int(silence_relax_turns))
-        self._states: dict[str, _RoomRhythmState] = {}
-
-    def configure(
-        self,
-        *,
-        ambient_cooldown_seconds: float | None = None,
-        budget_sensible: int | None = None,
-        budget_lively: int | None = None,
-        homeostatic_enabled: bool | None = None,
-        silence_relax_seconds: float | None = None,
-        silence_relax_turns: int | None = None,
-    ) -> None:
-        if ambient_cooldown_seconds is not None:
-            self.ambient_cooldown_seconds = max(0.0, min(600.0, float(ambient_cooldown_seconds)))
-        if budget_sensible is not None:
-            self.budget_sensible = max(0, min(60, int(budget_sensible)))
-        if budget_lively is not None:
-            self.budget_lively = max(0, min(60, int(budget_lively)))
-        if homeostatic_enabled is not None:
-            self.homeostatic_enabled = bool(homeostatic_enabled)
-        if silence_relax_seconds is not None:
-            self.silence_relax_seconds = max(30.0, min(7200.0, float(silence_relax_seconds)))
-        if silence_relax_turns is not None:
-            self.silence_relax_turns = max(1, min(200, int(silence_relax_turns)))
-
-    def _get_or_create(self, umo: str) -> _RoomRhythmState:
-        st = self._states.get(umo)
-        if st is None:
-            if len(self._states) >= _MAX_TRACKED_ROOMS:
-                oldest = min(
-                    self._states,
-                    key=lambda k: max(self._states[k].last_human_turn_at, self._states[k].last_bot_reply_at),
-                )
-                self._states.pop(oldest, None)
-            st = _RoomRhythmState()
-            self._states[umo] = st
-        return st
-
-    @staticmethod
-    def _prune_ambient(st: _RoomRhythmState, now: float) -> None:
-        cutoff = now - 60.0
-        st.ambient_reply_times = [ts for ts in st.ambient_reply_times if ts > cutoff]
-        fb_cutoff = now - _FEEDBACK_WINDOW_SECONDS
-        st.ambient_skip_times = [ts for ts in st.ambient_skip_times if ts > fb_cutoff]
-        st.barge_in_times = [ts for ts in st.barge_in_times if ts > fb_cutoff]
-
-    def record_ambient_skip(self, umo: str, *, now: float | None = None) -> None:
-        cur = time.time() if now is None else float(now)
-        st = self._get_or_create(umo)
-        self._prune_ambient(st, cur)
-        st.ambient_skip_times.append(cur)
-
-    def record_barge_in(self, umo: str, *, now: float | None = None) -> None:
-        cur = time.time() if now is None else float(now)
-        st = self._get_or_create(umo)
-        self._prune_ambient(st, cur)
-        st.barge_in_times.append(cur)
-
-    def record_human_turn(self, umo: str, *, now: float | None = None, count: int = 1) -> None:
-        cur = time.time() if now is None else float(now)
-        st = self._get_or_create(umo)
-        st.turns_since_bot_reply += max(1, int(count))
-        if st.first_human_turn_at <= 0.0:
-            st.first_human_turn_at = cur
-        st.last_human_turn_at = max(st.last_human_turn_at, cur)
-
-    def record_bot_reply(self, umo: str, *, now: float | None = None, is_ambient: bool = True) -> None:
-        cur = time.time() if now is None else float(now)
-        st = self._get_or_create(umo)
-        st.last_bot_reply_at = cur
-        st.turns_since_bot_reply = 0
-        if is_ambient:
-            st.last_ambient_reply_at = cur
-            self._prune_ambient(st, cur)
-            st.ambient_reply_times.append(cur)
-
-    def check_ambient_allowed(
-        self,
-        umo: str,
-        *,
-        presence_knob: str = "sensible",
-        is_direct: bool = False,
-        is_ongoing: bool = False,
-        now: float | None = None,
-    ) -> tuple[bool, str]:
-        if is_direct or is_ongoing:
-            return True, ""
-        knob = (presence_knob or "sensible").strip().lower()
-        if knob == "ghost":
-            return False, "ghost_mode"
-        cur = time.time() if now is None else float(now)
-        st = self._states.get(umo)
-        if st is not None:
-            if (
-                st.last_ambient_reply_at > 0.0
-                and self.ambient_cooldown_seconds > 0.0
-                and (cur - st.last_ambient_reply_at) < self.ambient_cooldown_seconds
-            ):
-                return False, "ambient_cooldown"
-            self._prune_ambient(st, cur)
-            recent_count = len(st.ambient_reply_times)
-        else:
-            recent_count = 0
-
-        budget = self.budget_lively if knob == "lively" else self.budget_sensible
-        if recent_count >= budget:
-            return False, "ambient_rate_limit"
-        return True, ""
-
-    def compute_homeostatic_adjustment(
-        self,
-        umo: str,
-        *,
-        presence_knob: str = "sensible",
-        is_direct: bool = False,
-        is_ongoing: bool = False,
-        world_state: Any = None,
-        timing_miss_rate: float | None = None,
-        now: float | None = None,
-    ) -> tuple[float, float, dict[str, Any]]:
-        cur = time.time() if now is None else float(now)
-        st = self._states.get(umo)
-        if st is not None:
-            self._prune_ambient(st, cur)
-            has_replied = st.last_bot_reply_at > 0.0
-            if has_replied:
-                seconds_since = max(0.0, cur - st.last_bot_reply_at)
-            elif st.first_human_turn_at > 0.0:
-                seconds_since = max(0.0, cur - st.first_human_turn_at)
-            else:
-                seconds_since = 0.0
-            turns_since = st.turns_since_bot_reply
-            ambient_last_min = len(st.ambient_reply_times)
-            skips_recent = len(st.ambient_skip_times)
-            barge_ins_recent = len(st.barge_in_times)
-        else:
-            has_replied, seconds_since, turns_since, ambient_last_min = False, 0.0, 0, 0
-            skips_recent, barge_ins_recent = 0, 0
-
-        eff_tmr: float | None = None
-        if timing_miss_rate is not None:
-            try:
-                val = float(timing_miss_rate)
-                if 0.0 <= val <= 1.0:
-                    eff_tmr = val
-            except (TypeError, ValueError):
-                eff_tmr = None
-
-        rhythm_ctx: dict[str, Any] = {
-            "seconds_since_bot_reply": round(seconds_since, 1),
-            "turns_since_bot_reply": turns_since,
-            "ambient_replies_last_min": ambient_last_min,
-            "ambient_skips_recent": skips_recent,
-            "barge_ins_recent": barge_ins_recent,
-        }
-        if eff_tmr is not None:
-            rhythm_ctx["timing_miss_rate"] = round(eff_tmr, 3)
-
-        knob = (presence_knob or "sensible").strip().lower()
-        if not self.homeostatic_enabled or is_direct or is_ongoing or knob == "ghost":
-            return 0.0, 0.0, rhythm_ctx
-
-        # Bounded, reversible adaptive feedback delta from timing_miss_rate, [SKIP], and barge-ins.
-        fb_join = 0.0
-        if eff_tmr is not None and eff_tmr >= 0.20:
-            # Decay stale timing_miss_rate linearly from 1.0 at 15 min silence down to 0.0 at 30 min.
-            tmr_scale = max(0.0, 1.0 - (seconds_since - 900.0) / 900.0) if seconds_since > 900.0 else 1.0
-            if tmr_scale > 0.0:
-                fb_join += min(0.14, (eff_tmr - 0.15) * 0.25) * tmr_scale
-        if skips_recent > 0:
-            fb_join += min(0.09, skips_recent * 0.03)
-        if barge_ins_recent >= 2:
-            fb_join += min(0.05, (barge_ins_recent - 1) * 0.025)
-        fb_join = round(min(_MAX_FEEDBACK_JOIN_DELTA, fb_join), 4)
-        fb_conf = round(min(0.08, fb_join * 0.5), 4)
-        if fb_join > 0.0:
-            rhythm_ctx["adaptive_join_delta"] = fb_join
-
-        base_join, base_conf = 0.0, 0.0
-        if has_replied and seconds_since < _RECENT_REPLY_TIGHTEN_WINDOW:
-            base_join, base_conf = _RECENT_REPLY_JOIN_DELTA, _RECENT_REPLY_CONF_DELTA
-        elif not _is_world_sleeping_or_busy(world_state) and seconds_since >= self.silence_relax_seconds and turns_since >= self.silence_relax_turns:
-            time_excess = max(0.0, (seconds_since - self.silence_relax_seconds) / self.silence_relax_seconds)
-            turn_excess = max(0.0, (turns_since - self.silence_relax_turns) / float(self.silence_relax_turns))
-            progress = min(1.0, 0.35 + 0.65 * min(1.0, 0.5 * (time_excess + turn_excess)))
-            base_join = round(_MAX_SILENCE_JOIN_RELAX * progress, 4)
-            base_conf = round(_MAX_SILENCE_CONF_RELAX * progress, 4)
-
-        total_join = round(max(_MAX_SILENCE_JOIN_RELAX, min(_MAX_TOTAL_JOIN_DELTA, base_join + fb_join)), 4)
-        total_conf = round(max(_MAX_SILENCE_CONF_RELAX, min(_MAX_TOTAL_CONF_DELTA, base_conf + fb_conf)), 4)
-        return total_join, total_conf, rhythm_ctx
-
-    def reset_session(self, umo: str) -> None:
-        self._states.pop(umo, None)

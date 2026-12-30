@@ -23,9 +23,10 @@ def resolve(context, provider_id):
     if provider_id and pid != provider_id:
         raise RuntimeError("Configured embedding service identity changed")
     entry = hp._extract_provider_entry(prov, "embedding") or {}
-    model = str(entry.get("model") or cfg.get("model") or getattr(prov, "model", "") or "")
+    model = str(cfg.get("embedding_model") or entry.get("model") or cfg.get("model") or getattr(prov, "model", "") or "")
     mc = cfg.get("model_config") if isinstance(cfg.get("model_config"), dict) else {}
     dimensions = int(getattr(prov, "dimensions", None) or cfg.get("dimensions") or cfg.get("embedding_dim")
+                     or (cfg.get("embedding_dimensions") if cfg.get("embedding_dimensions_mode") == "always" else 0)
                      or cfg.get("dimension") or mc.get("dimensions") or 0)
     version = (endpoint_identity(hp._extract_provider_base_url(prov)),
                endpoint_identity(getattr(getattr(prov, "client", None), "base_url", "")),

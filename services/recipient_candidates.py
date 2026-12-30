@@ -205,6 +205,10 @@ class Result:
     evidence: tuple[str, ...] = ()
 
 
+def addresses_room(text: str) -> bool:
+    return bool(_ROOM.search(text) or _SHIFT.search(text))
+
+
 def speech_direction(
     node: ConversationNode, prior: list[ConversationNode], bot: str, names: tuple[str, ...],
 ) -> Result | None:
@@ -212,7 +216,7 @@ def speech_direction(
     text = node.text.strip()
     if peer := called_peer(text, [node, *prior], node.user_id, bot, names):
         return Result("single", "peer_call", (peer,), 0.93)
-    if _ROOM.search(text) or _SHIFT.search(text):
+    if addresses_room(text):
         return Result("room", "public")
     return None
 

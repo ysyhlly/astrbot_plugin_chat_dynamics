@@ -10,8 +10,10 @@ from dataclasses import replace
 
 from ..models import RoutingResult
 from . import threadlm_route, topic_join
+from .graph_identity import quote_author
 from .recipient_candidates import EDGE, LIFETIME, LIMIT, LOOKBACK, RECENT, Plan, Result, directed, is_text, prepare
 from .recipient_review import decide, review
+from .room_rhythm import spoken_direction
 from .topic_state import ending, usable
 
 
@@ -56,10 +58,17 @@ def mark_fragments(dag, node, batch, author):
                 fragment.metadata["merged_into"] = node.msg_id
 
 
+def _peer_call(dag, node, bot, names) -> Result | None:
+    if node.mentioned_users or node.reply_to_id or node.metadata.get("at_all") or quote_author(node.metadata):
+        return None
+    direction = spoken_direction(dag, node, bot, names)
+    return direction if direction and direction.source == "peer_call" else None
+
+
 def _observe_individuals(sess, batch, names):
     """Remember clear per-author directions in an ambient batch without asking models or joining threads."""
     dag = sess.dag
-    items = batch.target_items if batch.multi_speaker_ambient else batch.background_items
+    items = [*batch.target_items, *batch.background_items] if batch.multi_speaker_ambient else batch.background_items
     for item in items:
         actual = dag.nodes.get(item.msg_id)
         if (
@@ -81,6 +90,10 @@ def _observe_individuals(sess, batch, names):
         observed = prepare(dag, line, RoutingResult(), bot=sess.bot_id, names=names, check_llm=False)
         decide(observed)
         r = observed.result
+        if r.source == "media":
+            r = _peer_call(dag, line, sess.bot_id, names) or r
+        if r.source == "peer_call":
+            actual.metadata["_audience_switch"] = True
         if r.targets and r.source not in ("direction", "question", "pair"):
             actual.metadata[EDGE] = {
                 "kind": r.kind,
@@ -94,17 +107,23 @@ def _observe_individuals(sess, batch, names):
 
 def prepare_turn(scheduler, sess, node, batch, base) -> Plan | None:
     router = scheduler.router
-    if (
-        not router.enabled
-        or not router.recipient_enabled
-        or not sess.group_id
-        or sess.is_private
-        or scheduler.config.routing_backend != "rerank"
-    ):
+    if not sess.group_id or sess.is_private:
         return None
     names = tuple(scheduler.config.bot_names)
-    if batch.multi_speaker_ambient or batch.background_items:
+    enabled = router.enabled and router.recipient_enabled and scheduler.config.routing_backend == "rerank"
+    if enabled and (batch.multi_speaker_ambient or batch.background_items):
         _observe_individuals(sess, batch, names)
+    # The normal text path resolves names in prepare(). Keep the same boundary on
+    # captions and when recipient ranking is off, using one original speaker only.
+    if (not batch.multi_speaker_ambient and not batch.merged_msg_ids and not base.vocative_mention
+            and (not enabled or not is_text(node))):
+        if direction := _peer_call(sess.dag, node, sess.bot_id, names):
+            return Plan(
+                node.user_id, node.msg_id, node.timestamp, node.text.strip(), sess.bot_id,
+                fixed=direction, result=direction, scope=sess.dag.umo, check_llm=False,
+            )
+    if not enabled:
+        return None
     plan = prepare(
         sess.dag,
         node,
@@ -300,6 +319,9 @@ def commit(dag, node, route: RoutingResult, plan: Plan | None, *, now: float | N
             trace=trace,
         )
     if not is_text(node) or r.source == "stale":
+        # An image caption ends an older bot exchange without becoming ranking evidence.
+        if r.source == "peer_call":
+            node.metadata["_audience_switch"] = True
         return route
     # A weak prediction is visible to the current judge only. It cannot seed a positive feedback loop.
     active = (

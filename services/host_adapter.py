@@ -140,16 +140,17 @@ def extract_event_fields(event: Any, *, bot_id: str, is_private: bool = False) -
 
     wake_attr = getattr(event, "is_at_or_wake_command", None)
     is_wake = bool(wake_attr()) if callable(wake_attr) else bool(wake_attr)
-    consumed_wake = get_consumed_wake_prefix(event)
-    has_reply_to_bot = bool(reply_sender_id and bot_id and reply_sender_id == bot_id)
-    if (
-        is_wake and not is_symbolic_prefix(consumed_wake) and not is_private
-        and not has_at_all and not has_reply_to_bot and bot_id and bot_id not in mentioned
-    ):
+    # The scheduler can resolve an opaque quote ID after this provisional wake.
+    inferred_wake = bool(
+        is_wake and not is_symbolic_prefix(get_consumed_wake_prefix(event)) and not is_private
+        and bot_id and not (has_at_all or mentioned or reply_sender_id)
+    )
+    if inferred_wake:
         mentioned.append(bot_id)
 
     return {
         "msg_id": msg_id, "reply_to_id": reply_to_id,
+        "_inferred_quote_wake": inferred_wake and bool(reply_to_id),
         "reply_sender_id": reply_sender_id, "reply_sender_name": reply_sender_name, "reply_text": reply_text,
         "reply_to_sender_id": reply_sender_id, "reply_to_sender_name": reply_sender_name, "reply_to_text": reply_text,
         "mentioned_users": mentioned, "mentioned_ids": list(mentioned), "image_attachments": image_attachments,

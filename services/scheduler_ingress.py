@@ -74,6 +74,8 @@ async def ingest_message(
         if changed or (sess.bot_id and bot_id and sess.bot_id != bot_id and (sess.turn_count or sess.dag.nodes)):
             self.cancel_user_delivery(umo)
             self.debounce.evict_session(umo)
+            self.room_budget.reset_session(umo)
+            self.vibe.reset_session(umo)
             sess.dag = ConversationDAG(umo)
             sess.recent_forwards.clear()
             sess.last_reply_at = 0.0
@@ -81,6 +83,11 @@ async def ingest_message(
             sess.persona_prompt, sess.persona_prompt_at = "", 0.0
         sess.dag.threads.lifetime = min(self.router.topic_window_seconds, sess.dag.ttl_seconds)
         quoted = sess.dag.receipts.resolve(sess.dag, reply_to_id, now, quote_author(extra_meta))
+        # The host inferred a wake before the quote author was available. Once
+        # resolved, let the quote itself determine the audience (including bot replies).
+        if extra_meta.pop("_inferred_quote_wake", False) and quoted and quoted.user_id:
+            mentions = [uid for uid in mentions if uid != bot_id]
+            extra_meta["mentioned_ids"] = [uid for uid in extra_meta.get("mentioned_ids", ()) if uid != bot_id]
         blocked = shield_incoming(self.runtime_tuning, clean, extra_meta, quoted)
         node_meta = img_ctx.record_ingested_images(self.image_store, umo=umo, msg_id=mid, user_id=user_id, sender_name=sender_name, extra_meta=extra_meta, reply_to_id=reply_to_id, timestamp=now)
 

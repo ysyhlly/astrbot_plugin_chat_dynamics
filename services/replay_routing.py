@@ -95,7 +95,14 @@ def replay_direction(
     if stored and not rebuild:
         fields = {k: stored[k] for k in RoutingResult().to_dict() if k in stored}
         fields["addressee_ids"] = tuple(fields.get("addressee_ids") or ())
-        return RoutingResult(**fields)
+        route = RoutingResult(**fields)
+        # Diagnostics are stored outside the public route. Restore only the evidence used by the peer gate.
+        recipient = stored.get("recipient")
+        if route.reason in {"recipient_answer", "recipient_exchange"} and isinstance(recipient, dict):
+            evidence = recipient.get("evidence")
+            if isinstance(evidence, list) and evidence:
+                route.trace["recipient"] = {"evidence": list(evidence)}
+        return route
     route = explicit_direction(
         mentions=meta["mentioned_ids"], at_all=bool(meta.get("at_all")), author=quote_author(meta),
         has_ref=bool(meta.get("reply_to_id")), bot=bot, text=text, names=names,

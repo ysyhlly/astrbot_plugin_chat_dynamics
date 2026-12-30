@@ -26,7 +26,9 @@ from .budget import AgentBudgetScheduler
 from .debounce import DebounceBuffer
 from .debounce_state import member_metadata
 from .decider import BuiltinParticipationDecider, private_boundary_decision
+from .decision_codec import peer_decision
 from .graph import ConversationDAG, ConversationRouter
+from .jev_vision import decision_images
 from .pacer import BuiltinPacer, ReplyRhythm, reply_rhythm
 from .room_rhythm import BatchPlan, RoomBudgetTracker, amend_plan, plan_batch_turns
 from .scheduler_ingress import ingest_message
@@ -210,7 +212,6 @@ class CoreDialogueScheduler:
                 self.store.record_decision(track_activity=False, umo=turn.umo, msg_id=p_mid, user_id=p_uid, should_reply=False, action="ignore", reason="cooldown_active", backend="cooldown", confidence=1.0)
                 self._persist_session_locked(sess, self.vibe.get_mode(sess.umo, now=now))
                 return
-            self.room_budget.record_human_turn(turn.umo, now=now, count=len(turn.items))
 
         # Limit event and quote fallbacks to the selected speaker, even for a single anchor with bystanders.
         members = turn.metadata.get("_members", {})
@@ -270,7 +271,6 @@ class CoreDialogueScheduler:
                 turn.consolidated_text = plan.consolidated_text
                 turn.metadata["end_time"] = changes[-1].timestamp
                 turn.metadata["duration"] = max(0.0, turn.end_time - turn.start_time)
-                self.room_budget.record_human_turn(turn.umo, now=now, count=len(changes))
             plan.consolidated_text = self.debounce.bound_text(plan.consolidated_text)
             trace = lt.init_turn_trace(turn.umo, ingest_ms=self._last_ingest_ms.get(turn.umo, 0.0), turn_metadata=turn.metadata, items=plan.target_items or turn.items)
             node, target_uid, target_text, reply_meta = ts.resolve_batch_dag_node(sess.dag, plan, turn, bot_id=sess.bot_id, now=now,
@@ -300,6 +300,7 @@ class CoreDialogueScheduler:
         boundary = private_boundary_decision(plan.target_items[-1].text, msg_id) if is_private and plan.target_items else None
         prefetch_job: pf.PrefetchJob | None = None
         pending_snapshot = 0
+        release_ambient = None
         outcome = "unknown"
         try:
             if can_barge_in:
@@ -361,9 +362,18 @@ class CoreDialogueScheduler:
             trace.decision_ctx_ms = (time.monotonic() - t_dctx0) * 1000.0
             is_direct = routing.explicit_mention or routing.explicit_reply_to_bot or routing.vocative_mention or is_private
             is_ongoing = routing.ongoing_bot_thread
-            ts.apply_homeostatic_context(self, dec_input, umo=turn.umo, presence_knob=eff_presence, is_direct=is_direct, is_ongoing=is_ongoing, now=now)
+            if not is_private:
+                self.room_budget.bind_split_session(umo, group_id=group_id, bot_id=bot_id, persona_id=persona_id)
+            public_turn = ts.apply_homeostatic_context(
+                self, dec_input, umo=turn.umo, presence_knob=eff_presence, is_direct=is_direct,
+                is_ongoing=is_ongoing, shadow=eff_shadow, now=now,
+            )
             t_dec0 = time.monotonic()
             if boundary is None:
+                if self.decider.backend == "jev" and self.decider.jev_vision_enabled:
+                    images = decision_images(self.runtime_tuning, plan, node, sess.dag, dec_input)
+                    if images:
+                        dec_input.metadata = {**dec_input.metadata, "_jev_images": images}
                 cancelled, decision = await dc.await_cancellable(self._invoke_decider(dec_input, msg_id), delivery.cancel_ev)
             else:
                 cancelled, decision = delivery.cancel_ev.is_set(), boundary
@@ -376,6 +386,8 @@ class CoreDialogueScheduler:
                 is_ongoing=is_ongoing, eff_shadow=eff_shadow, vibe_mode=vibe_mode, keep_judging_on_reply=can_barge_in, dec_input=dec_input,
             ):
                 return
+            if public_turn and not eff_shadow and decision.reason not in {"other_recipient", "boundary_or_sensitive", "low_value_chatter"}:
+                self.room_budget.record_human_turn(turn.umo, now=now)
             gate_blocked, peer_bots = ts.apply_post_decision_gates(
                 self, decision, umo=turn.umo, target_uid=target_uid, presence_knob=eff_presence, is_direct=is_direct, is_ongoing=is_ongoing, now=now,
             )
@@ -392,6 +404,8 @@ class CoreDialogueScheduler:
             snapshot_id = dr.capture_decision_snapshot(self, dec_input, decision, shadow=eff_shadow)
             if group_id and not is_private and decision.should_reply and not eff_shadow:
                 pending_snapshot = snapshot_id
+                if not (is_direct or is_ongoing) and self._reply_generator is not None:
+                    release_ambient = self.room_budget.reserve_ambient(umo)
             async with sess.lock:
                 if delivery.cancel_ev.is_set() or not current_turn(self, sess, turn):
                     return
@@ -423,6 +437,8 @@ class CoreDialogueScheduler:
             outcome = "failed"
             raise
         finally:
+            if release_ambient:
+                release_ambient()
             if pending_snapshot:
                 self._settle_snapshot(pending_snapshot, delivery, outcome)
             if prefetch_job is not None and not prefetch_job.consumed:
@@ -475,6 +491,8 @@ class CoreDialogueScheduler:
     async def _invoke_decider(self, dec_input: m.DecisionInput, msg_id: str) -> ParticipationDecision:
         if dec_input.is_private and (boundary := private_boundary_decision(dec_input.text, msg_id)):
             return boundary
+        if peer := peer_decision(dec_input):
+            return peer
         return await self._invoke_slot("chat.decider", lambda h: h(dec_input), lambda r: m.coerce_decision(r, msg_id), lambda: self.decider(dec_input))
 
     async def _invoke_pacer(self, *, text: str, mode: GroupChatMode, rhythm: ReplyRhythm | None = None,

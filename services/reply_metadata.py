@@ -96,10 +96,13 @@ def _build_reply_sent_metadata(
         "followup_cue_id": extra_map.get("followup_cue_id", 0),
         **({"trigger_mentioned_ids": _coerce_unique_strs(extra_map.get("mentioned_ids"))}
            if extra_map.get("followup_cue_id") and extra_map.get("mentioned_ids") else {}),
+        **({"memory_injected_evidence_ids": _coerce_int_list(extra_map["memory_injected_evidence_ids"])}
+           if extra_map.get("memory_injected_evidence_ids") else {}),
         **({"shared_moment_evidence_ids": _coerce_int_list(extra_map["shared_moment_evidence_ids"]),
-            "shared_moment_event_id": extra_map.get("shared_moment_event_id", 0),
-            "_memory_sources": _coerce_unique_strs(extra_map.get("_memory_sources"))}
+            "shared_moment_event_id": extra_map.get("shared_moment_event_id", 0)}
            if extra_map.get("shared_moment_evidence_ids") else {}),
+        **({"_memory_sources": _coerce_unique_strs(extra_map.get("_memory_sources"))}
+           if extra_map.get("shared_moment_evidence_ids") or extra_map.get("memory_injected_evidence_ids") else {}),
         "feedback_injected_case_ids": _coerce_int_list(extra_map.get("feedback_injected_case_ids")),
         "feedback_injected_lesson_ids": _coerce_int_list(extra_map.get("feedback_injected_lesson_ids")),
         "rl_rollout": rollout,

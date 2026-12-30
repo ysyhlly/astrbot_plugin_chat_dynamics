@@ -585,6 +585,7 @@ class AgentBudgetScheduler:
         }
         return {
             "capacity": self.capacity,
+            "max_concurrency": self.capacity,  # Compatibility with previously shipped overview panels.
             "reply_reserve": self.reply_reserve,
             "bg_idle_grace_seconds": self.bg_idle_grace_seconds,
             "preempt_local_same_origin": self.preempt_local_same_origin,

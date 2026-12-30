@@ -208,6 +208,8 @@ async def ingest(self: Any, event: Any) -> None:
     sender_name = str(raw_name or user_id).strip()
     persona_id, persona_prompt = await ha.resolve_persona(self.context, umo)
     meta: dict[str, Any] = {"mentioned_ids": list(fields["mentioned_users"])}
+    if fields.get("_inferred_quote_wake"):
+        meta["_inferred_quote_wake"] = True
     for rkey in ("at_all", "image_attachments", "reply_image_attachments", "reply_sender_id", "reply_sender_name", "reply_text", "reply_to_sender_id", "reply_to_sender_name", "reply_to_text"):
         if fields.get(rkey):
             meta[rkey] = fields[rkey]

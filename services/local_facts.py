@@ -108,17 +108,22 @@ def source_lines(ctx, hits, *, from_tool=False):
     """Only attributable original statements, from selected, visible same-session evidence."""
     extra = ctx.extra
     ids = extra.get("memory_injected_ids") or extra.get("injected_memory_ids") or ()
+    raw_ids = extra.get("memory_injected_evidence_ids") or ()
     if not isinstance(hits, (list, tuple)) or not isinstance(ids, (list, tuple, set)):
         return
     for hit in hits[:12]:
         if not visible(ctx, hit) or hit.get("conflicts") or not visible(ctx, hit.get("metadata", {})):
             continue
-        if not from_tool and (not hit.get("memory_id") or hit.get("memory_id") not in ids):
+        raw = hit.get("memory_id") == 0 and hit.get("metadata", {}).get("source") == "raw_evidence"
+        if not from_tool and not raw and (not hit.get("memory_id") or hit.get("memory_id") not in ids):
             continue
         evidence = hit.get("evidence", ())
         if not isinstance(evidence, (tuple, list)):
             continue
         for row in evidence[:8]:
+            if raw and not from_tool and (not isinstance(raw_ids, (list, tuple, set))
+                                          or not isinstance(row, dict) or row.get("id") not in raw_ids):
+                continue
             if visible(ctx, row) and str(row.get("sender_id") or "") == str(ctx.sender_id):
                 yield str(row.get("text") or "")[:240]
 

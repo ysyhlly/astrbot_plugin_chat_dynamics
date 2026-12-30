@@ -34,9 +34,9 @@ from .debounce import IncompletenessDetector
 from .decision_codec import (
     build_decision_questions,
     build_decision_state,
-    is_substantive_ambient_text,
     map_answers_to_decision,
     parse_decision_answers,
+    peer_decision,
     sanitize_error_detail,
 )
 from .jev_adapter import CURRENT_DECISION_UMO, HostJevEvaluator
@@ -171,6 +171,7 @@ class BuiltinParticipationDecider:
         self.calibrated_ambient_sensible_floor = max(0.05, min(0.95, float(calibrated_ambient_sensible_floor)))
         self.calibrated_ambient_quote_penalty = max(0.0, min(0.30, float(calibrated_ambient_quote_penalty)))
         self._jev_evaluator = jev_evaluator
+        self.jev_vision_enabled = True
         # Only use the circuit, never the gateway's admission queue or its shared provider state.
         # Each replay gets a fresh decider, independent of live availability.
         self._jev_circuit = AgentBudgetScheduler(circuit_threshold=2, circuit_base_cooldown=30, circuit_max_cooldown=120)
@@ -226,6 +227,7 @@ class BuiltinParticipationDecider:
 
     def configure_from_mapping(self, cfg: dict[str, Any], default_backend: str) -> None:
         """Resolve the same participation settings for a live scheduler or a replay side."""
+        self.jev_vision_enabled = cfg.get("jev_vision_enabled", True) is True
         backend = str(cfg.get("participation_backend") or default_backend)
         timeout = float(cfg.get("jev_timeout" if backend == "jev" else "decision_llm_timeout", 6.0))
         self.configure(
@@ -277,6 +279,9 @@ class BuiltinParticipationDecider:
                 0.95, 0.05, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
             )
 
+        if peer := peer_decision(inp):
+            return peer
+
         if _is_addressed_closure(inp, text):
             return ParticipationDecision(
                 True, "close", "disengaging", "brief", "social_signal",
@@ -322,18 +327,6 @@ class BuiltinParticipationDecider:
                 0.90, 0.10, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
             )
 
-        if inp.routing.addressee_ids and not inp.routing.bot_is_addressee and inp.routing.addressee_confidence >= 0.85:
-            allow_lively_quote = (
-                inp.routing.reason == "rule_explicit_quote"
-                and inp.presence_knob == "lively"
-                and is_substantive_ambient_text(text, min_chars=6)
-            )
-            if not allow_lively_quote:
-                return ParticipationDecision(
-                    False, "ignore", "observing", "brief", "other_recipient",
-                    inp.routing.addressee_confidence, 0.10, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
-                )
-
         questions = build_decision_questions(
             include_completion=self.semantic_completion_enabled and not getattr(inp, "force_complete", False)
         )
@@ -363,7 +356,7 @@ class BuiltinParticipationDecider:
         backend = "builtin:jev"
         try:
             if self.backend == "jev" and self._jev_evaluator is not None:
-                raw_ans = await self._evaluate_jev(inp.umo, state, questions)
+                raw_ans = await self._evaluate_jev(inp, state, questions)
                 if isinstance(raw_ans, dict):
                     validated = parse_decision_answers(json.dumps({"answers": raw_ans}, ensure_ascii=False), questions)
             elif self.backend == "llm":
@@ -408,9 +401,9 @@ class BuiltinParticipationDecider:
             j_delta = float(getattr(inp, "homeostatic_join_delta", 0.0) or 0.0)
             c_delta = float(getattr(inp, "homeostatic_conf_delta", 0.0) or 0.0)
             if j_delta:
-                eff_prob = max(0.25, min(0.95, eff_prob + j_delta))
+                eff_prob = max(0.05, min(0.99, eff_prob + j_delta))
             if c_delta:
-                eff_conf = max(0.30, min(0.95, eff_conf + c_delta))
+                eff_conf = max(0.10, min(0.99, eff_conf + c_delta))
         return eff_prob, eff_conf
 
     @contextmanager
@@ -461,14 +454,16 @@ class BuiltinParticipationDecider:
                         raise BudgetBusyError("Jev provider queue timeout", reason="queue_timeout") from exc
                     raise
 
-    async def _evaluate_jev(self, umo: str, state: dict[str, Any], questions: dict[str, Any]) -> Any:
+    async def _evaluate_jev(self, inp: DecisionInput, state: dict[str, Any], questions: dict[str, Any]) -> Any:
         evaluator = self._jev_evaluator
         assert evaluator is not None
         safe_state = state or {"status": "check"}
-        token = CURRENT_DECISION_UMO.set(umo)
+        token = CURRENT_DECISION_UMO.set(inp.umo)
         try:
             if isinstance(evaluator, HostJevEvaluator):
-                return await evaluator(safe_state, questions, invoke=self._invoke_jev)
+                images = inp.metadata.get("_jev_images") if self.jev_vision_enabled else None
+                return await evaluator(safe_state, questions, invoke=self._invoke_jev,
+                                       images=images, timeout=self.timeout)
             return await self._invoke_jev(self.decision_provider or "custom", lambda: evaluator(safe_state, questions))
         finally:
             CURRENT_DECISION_UMO.reset(token)
@@ -477,13 +472,14 @@ class BuiltinParticipationDecider:
         self, state: dict[str, Any], questions: dict[str, dict[str, Any]], inp: DecisionInput
     ) -> ParticipationDecision | None:
         try:
-            raw_answers = await self._evaluate_jev(inp.umo, state, questions)
+            raw_answers = await self._evaluate_jev(inp, state, questions)
             if not isinstance(raw_answers, dict):
                 return None
             validated = parse_decision_answers(json.dumps({"answers": raw_answers}, ensure_ascii=False), questions)
             eff_prob, eff_conf = self._effective_floors(inp)
             return map_answers_to_decision(
                 validated, inp, backend="builtin:jev", join_floor=eff_prob, min_confidence=eff_conf,
+                global_join_floor=self.reply_probability_threshold / 100.0,
                 calibrated_ambient_enabled=self.calibrated_ambient_enabled,
                 calibrated_ambient_lively_floor=self.calibrated_ambient_lively_floor,
                 calibrated_ambient_sensible_floor=self.calibrated_ambient_sensible_floor,
@@ -511,6 +507,7 @@ class BuiltinParticipationDecider:
             eff_prob, eff_conf = self._effective_floors(inp)
             return map_answers_to_decision(
                 validated, inp, backend="builtin:llm", join_floor=eff_prob, min_confidence=eff_conf,
+                global_join_floor=self.reply_probability_threshold / 100.0,
                 calibrated_ambient_enabled=self.calibrated_ambient_enabled,
                 calibrated_ambient_lively_floor=self.calibrated_ambient_lively_floor,
                 calibrated_ambient_sensible_floor=self.calibrated_ambient_sensible_floor,
